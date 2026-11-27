@@ -4,6 +4,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
+Type=exec
 User=cdt-management
 Group=cdt-management
 WorkingDirectory=/opt/cdt-management
@@ -13,6 +14,8 @@ UMask=0077
 Environment=CDT_DATA_DIR=/var/lib/cdt-management
 EnvironmentFile=-/etc/cdt-management.env
 ExecStart=/opt/cdt-management/cdt-management
+ExecStartPost=/opt/cdt-management/cdt-management --wait-ready
+TimeoutStartSec=40s
 Restart=on-failure
 RestartSec=5s
 

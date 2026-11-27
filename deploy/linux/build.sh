@@ -16,7 +16,7 @@ work_dir=$(mktemp -d)
 staged_archive=''
 cleanup() {
   if [[ -n "$staged_archive" ]]; then
-    rm -f -- "$staged_archive"
+    rm -f -- "$staged_archive" "$staged_archive.sha256"
   fi
   rm -rf -- "$work_dir"
 }
@@ -37,6 +37,9 @@ bundle="$work_dir/dist/cdt-management"
 install -m 0644 "$script_dir/cdt-management.service" "$project_dir/LICENSE" "$project_dir/NOTICE.md" "$bundle/"
 staged_archive=$(mktemp "$output_dir/.$archive.XXXXXX")
 tar -czf "$staged_archive" -C "$work_dir/dist" cdt-management
-chmod 0644 "$staged_archive"
+digest=$(sha256sum "$staged_archive")
+printf '%s  %s\n' "${digest%% *}" "$archive" > "$staged_archive.sha256"
+chmod 0644 "$staged_archive" "$staged_archive.sha256"
 mv -f -- "$staged_archive" "$output_dir/$archive"
+mv -f -- "$staged_archive.sha256" "$output_dir/$archive.sha256"
 echo "已生成 $output_dir/$archive"

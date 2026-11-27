@@ -19,7 +19,6 @@
 
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 ![python](https://img.shields.io/badge/python-3.13-blue)
-![docker](https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ed)
 
 ## 🖥️界面
 
@@ -156,9 +155,27 @@
 
 **目的**：换班、故障转移、熔断、超限停机、均衡切换、抢占恢复、异常与每日报告都会推送，不用盯面板。
 
-## 🐧 Linux 原生部署
+## 🚀 Linux 原生部署
 
-Linux x86_64 服务器可从 [GitHub Releases](https://github.com/BeacherZ/cdt-management/releases) 下载 `cdt-management-linux-amd64.tar.gz`，解压后直接启动。
+支持 Linux amd64（`uname -m` 显示 `x86_64`），兼容基线为 glibc 2.35。发布包自带后端运行库和前端资源。
+
+### 一键安装和升级
+
+在使用 systemd 的服务器上运行下面的命令。脚本会下载并验证最新发布包，安装服务并设为开机启动。重跑同一条命令即可升级。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/uyo8os/cdt-management/main/install.sh | sudo bash
+```
+
+默认访问 `http://服务器地址:8282`。程序位于 `/opt/cdt-management`，数据位于 `/var/lib/cdt-management`。可用 `PORT` 和 `DIR` 指定端口和独立的数据目录。升级会继续使用现有的配置和数据目录。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/uyo8os/cdt-management/main/install.sh | sudo env PORT=18282 DIR=/srv/cdt-data bash
+```
+
+### 解压直接运行
+
+下载 [最新的 amd64 发布包](https://github.com/uyo8os/cdt-management/releases/latest/download/cdt-management-linux-amd64.tar.gz)，保留整个解压目录。
 
 ```bash
 tar -xzf cdt-management-linux-amd64.tar.gz
@@ -166,93 +183,41 @@ cd cdt-management
 ./cdt-management
 ```
 
-访问 `http://你的地址:8282` 创建管理员。发布目录自带后端运行库和前端资源，服务器无需安装 Docker、Python 或 Node.js。默认数据写入与可执行文件同级的 `data/`。兼容范围、开机自启、升级和存量数据迁移见 [Linux 部署指南](docs/linux-deployment.md)。
-
-## 🚀 Docker 快速开始
-
-三种装法任选。默认数据目录 `/opt/docker/cdt-management`，宿主机 `8282` 映射容器 `8080`。
-
-装好后访问 `http://你的地址:8282`，首次会引导创建管理员。
-
-### 方式一：一键脚本（最省事）
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | bash
-```
-
-内部走方式三的 `docker run`；没装 Docker 会自动装。换端口或目录加环境变量：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | PORT=18282 DIR=/srv/cdt bash
-```
-
-**升级**：重跑同一条命令。已是最新就不动容器，有新版本才重建，数据不动。
-
-### 方式二：docker compose
-
-```yaml
-services:
-  cdt-management:
-    image: ghcr.io/beacherz/cdt-management:latest
-    container_name: cdt-management
-    restart: unless-stopped
-    init: true
-    ports:
-      - "8282:8080"
-    environment:
-      TZ: Asia/Shanghai
-      CDT_DATA_DIR: /data
-    volumes:
-      - /opt/docker/cdt-management:/data
-```
-
-```bash
-mkdir -p /opt/docker/cdt-management
-docker compose up -d
-docker compose logs -f cdt-management
-```
-
-**升级**（两行一起粘，任意目录可跑）：
-
-```bash
-D=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' cdt-management)
-cd "$D" && docker compose pull && docker compose up -d
-```
-
-### 方式三：docker run
-
-```bash
-mkdir -p /opt/docker/cdt-management
-
-docker run -d --name cdt-management --restart unless-stopped --init \
-  -p 8282:8080 \
-  -e TZ=Asia/Shanghai \
-  -e CDT_DATA_DIR=/data \
-  -v /opt/docker/cdt-management:/data \
-  ghcr.io/beacherz/cdt-management:latest
-```
-
-**升级**：
-
-```bash
-docker pull ghcr.io/beacherz/cdt-management:latest
-docker rm -f cdt-management
-# 再把上面那条 docker run 原样粘一次，挂载目录不动，数据不会丢
-```
-
-Windows 挂载路径写成 `-v D:/docker/cdt-management:/data`。
+默认数据位置为可执行文件同级的 `data/`。可用 `CDT_DATA_DIR` 指向独立目录。
 
 ### 卸载
 
-```bash
-# 只删本项目（容器、镜像和数据目录一起删）
-curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | UNINSTALL=1 bash
+卸载脚本会停止服务、移除开机启动和程序文件，保留数据与环境配置。
 
-# 连 Docker 一起卸（本机所有容器和镜像都会没）
-curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | UNINSTALL=docker bash
+```bash
+curl -fsSL https://raw.githubusercontent.com/uyo8os/cdt-management/main/uninstall.sh | sudo bash
 ```
 
-两条都会再确认一次 `yes`。
+要同时清理默认数据目录和环境配置，执行 `curl -fsSL https://raw.githubusercontent.com/uyo8os/cdt-management/main/uninstall.sh | sudo env PURGE=1 bash`。自定义数据目录由用户管理。迁移、日志和手动配置见 [Linux 部署指南](docs/linux-deployment.md)。
+
+## 发布版本
+
+发布由 [Publish release](https://github.com/uyo8os/cdt-management/actions/workflows/publish.yml) 工作流执行。后端回归、API 冒烟、Linux amd64 构建及原生启动测试通过后，工作流会上传 `cdt-management-linux-amd64.tar.gz` 和 `.sha256` 校验文件，并将 GitHub Release 设为 Latest。
+
+### 修改版本号
+
+以 `1.8.3` 为例，修改 `app/settings.py` 中的 `VERSION`，再运行下面的命令，让 npm 同步更新 `web/package.json` 和 `web/package-lock.json`。
+
+```bash
+npm --prefix web version 1.8.3 --no-git-tag-version
+```
+
+把 `.github/workflows/publish.yml` 中 `version_tag` 的 `default` 改成 `'v1.8.3'`，运行 `python scripts/publish_release.py version` 校验。发布所选的分支或标签需包含这些版本改动。
+
+### 触发发布
+
+- **标签发布**。在要发布的提交上打 `vX.Y.Z` 标签，并推送该标签。例如 `git tag -a v1.8.3 -m 'v1.8.3'`，再运行 `git push origin v1.8.3`。注解标签的说明会进入 Release 正文。
+- **手动发布**。在 GitHub 打开 **Actions → Publish release → Run workflow**，选择分支，填写 **Stable version tag (vX.Y.Z)**。工作流会在需要时创建指向所选提交的标签。已有标签指向其他提交、对应 Release 已存在（含草稿），或输入与项目版本不一致时，运行会报错停止。
+
+### GitHub 后台与 Secrets
+
+- 启用仓库的 GitHub Actions，并让 `publish.yml` 出现在默认分支，才能看到 **Run workflow**。
+- 工作流使用 GitHub 自动提供的 `GITHUB_TOKEN`，无需手动添加 Secrets。仓库或组织的策略及标签规则须允许工作流创建标签和 Release。
 
 ## 🔑阿里云 RAM 权限
 

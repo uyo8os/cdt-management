@@ -1,0 +1,70 @@
+name: Publish release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: Stable version tag (vX.Y.Z)
+        type: string
+        required: true
+        default: 'v1.8.2'
+
+# Serialize releases to prevent concurrent writes to tags and Latest.
+concurrency:
+  group: cdt-management-publish-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 校验版本和远端状态
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION_TAG: ${{ inputs.version_tag }}
+        run: python3 scripts/publish_release.py check
+
+  build:
+    needs: check
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+    with:
+      release_commit: ${{ needs.check.outputs.commit }}
+      release_tag: ${{ needs.check.outputs.tag }}
+
+  release:
+    name: 发布 GitHub Release
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: cdt-management-linux-amd64
+          path: dist/release
+      - name: 上传发布包并设为 Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION_TAG: ${{ inputs.version_tag }}
+          VERIFIED_TAG: ${{ needs.check.outputs.tag }}
+          VERIFIED_COMMIT: ${{ needs.check.outputs.commit }}
+        run: |
+          python3 scripts/publish_release.py publish \
+            --asset dist/release/cdt-management-linux-amd64.tar.gz

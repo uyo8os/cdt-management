@@ -1,128 +1,86 @@
 name: build
 
-# 推 main / dev 或手动触发 → 验证镜像和 Linux 二进制构建
-# 打 v* 标签 → 推送镜像并将 Linux 二进制包附到对应发行版
-#
-# **为什么 main 不推送**：以前每次提交都推一个 sha 镜像，结果软件包里堆了
-# 210 个版本、其中 180 个没 tag，和发行版完全对不上。现在只有发版才落盘，
-# 发行版数量和软件包版本数量就一一对应了。
-#
-# paths-ignore：只改文档不重跑构建。注意路径过滤对 tag 推送不生效
-# （官方文档："Path filters are not evaluated for pushes of tags."），
-# 所以打 v* 标签一定会构建，发版流程不受影响。
 on:
   push:
     branches: [main, dev]
-    tags: ['v*']
     paths-ignore:
       - '**.md'
       - 'docs/**'
-      - 'scripts/**'
       - 'LICENSE'
       - '.gitignore'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_commit:
+        type: string
+        required: true
+      release_tag:
+        type: string
+        required: true
 
-env:
-  IMAGE: ghcr.io/beacherz/cdt-management
+permissions:
+  contents: read
 
 jobs:
-  image:
+  tests:
+    name: 后端测试
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v4
-
-      # 构建溯源全部取「确定性」的值：同一个提交无论谁触发、什么时候触发，
-      # 算出来的版本号/提交/时间都一样。这样同一个提交不会产出两个不同 digest
-      # 的镜像，软件包里一个发行版就只有一行。
-      # BUILT_AT 不用 github.event.repository.updated_at：那个值会随推送事件变，
-      # 正是它让同一版本出现两份镜像（1.1.11 和 sha-0b4fec0 各一行）。
-      - id: stamp
-        name: 读取版本与构建溯源
+        with:
+          ref: ${{ inputs.release_commit || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: 校验项目版本
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          set -euo pipefail
-          ver="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' app/settings.py)"
-          {
-            echo "ver=$ver"
-            echo "sha=$(git rev-parse HEAD)"
-            echo "date=$(git log -1 --format=%cI)"
-          } >> "$GITHUB_OUTPUT"
-          echo "版本 $ver，提交 $(git rev-parse --short HEAD)"
-
-      # 版本号只有两个真相来源：app/settings.py 和 web/package.json。
-      # tag 与它们不一致时直接失败，而不是默默发一个版本号对不上的镜像。
-      - name: 校验版本号
-        if: github.ref_type == 'tag'
-        run: |
-          set -euo pipefail
-          tag_ver="${GITHUB_REF_NAME#v}"
-          py_ver="${{ steps.stamp.outputs.ver }}"
-          pkg_ver="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' web/package.json)"
-          echo "tag=$tag_ver  settings.py=$py_ver  package.json=$pkg_ver"
-          if [ "$tag_ver" != "$py_ver" ] || [ "$tag_ver" != "$pkg_ver" ]; then
-            echo "::error::版本号不一致。先把 app/settings.py 和 web/package.json 改成 ${tag_ver}，再打标签。"
+          version=$(python scripts/publish_release.py version)
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "v$version" ]]; then
+            echo "::error::标签 $RELEASE_TAG 与程序版本 $version 不一致"
             exit 1
           fi
-
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/login-action@v3
-        if: github.ref_type == 'tag'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # 只有发版才推送，所以这里产出的 tag 只服务发行版：
-      #   latest      最新发行版，给日常 pull 用
-      #   v1.1.12     与 GitHub 发行版同名（tag 统一带 v，跟 Release 一致）
-      #   sha-26b1def 这次发版对应的提交
-      # 不再产出不带 v 的 1.1.12：镜像 tag 与发行版同名，用户在 GHCR 和发行版
-      # 页之间才能一眼对上版本、判断要不要更新（带不带 v 都按 GitHub 惯例带 v）。
-      # flavor latest=false：关掉 metadata-action 给 semver 自动补 latest 的行为，
-      # 让 latest 只有「打 v* 标签」一个来源，不再有第二条路径抢它。
-      #
-      # 注意：tags 是块标量，在里面写 # 会被当成 tag 内容，注释只能放这里。
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE }}
-          flavor: |
-            latest=false
-          tags: |
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=ref,event=tag
-            type=sha,prefix=sha-
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          # main / dev / 手动触发只验证能编出来，不落盘：软件包里不留开发版，
-          # 发行版与软件包版本才能一一对应。
-          push: ${{ github.ref_type == 'tag' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # 一键脚本靠 cn.cdt-management.version 这个 label 判断要不要升级。
-          # 版本号取自 app/settings.py，与镜像里 org.opencontainers.image.version、
-          # 关于页显示的版本完全同源，不会再出现 v1.1.12 与 1.1.12 两种写法。
-          build-args: |
-            VERSION=${{ steps.stamp.outputs.ver }}
-            COMMIT=${{ steps.stamp.outputs.sha }}
-            BUILT_AT=${{ steps.stamp.outputs.date }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          echo "项目版本 $version"
+      - run: python -m pip install -r requirements.txt
+      - name: 运行后端回归测试
+        env:
+          CDT_DRY_RUN: '1'
+        run: |
+          for test_file in scripts/test_*.py; do
+            python "$test_file"
+          done
+      - name: 运行 dry-run API 冒烟测试
+        env:
+          CDT_DRY_RUN: '1'
+          CDT_MOCK_OP_DELAY: '0'
+          CDT_LISTEN_HOST: '127.0.0.1'
+          CDT_LISTEN_PORT: '8099'
+        run: |
+          npm --prefix web ci --ignore-scripts
+          npm --prefix web run build
+          export CDT_DATA_DIR
+          CDT_DATA_DIR=$(mktemp -d "$RUNNER_TEMP/cdt-smoke.XXXXXXXX")
+          python -m app.main &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true; wait "$server" || true' EXIT
+          url=http://127.0.0.1:$CDT_LISTEN_PORT
+          curl --noproxy '*' --retry 20 --retry-connrefused --retry-delay 1 --max-time 2 -fsS "$url/api/health"
+          python scripts/smoke_test.py "$url"
 
   linux-binary:
     name: Linux 二进制 (amd64)
     runs-on: ubuntu-22.04
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_commit || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -137,53 +95,14 @@ jobs:
             deploy/linux/requirements.txt
       - name: 构建目录式发布包
         run: bash deploy/linux/build.sh
-      - name: 在干净的 Ubuntu 22.04 中验证发布包
-        run: python deploy/linux/smoke.py dist/linux/cdt-management-linux-amd64.tar.gz
+      - name: 验证校验值与原生启动
+        run: |
+          (cd dist/linux && sha256sum --check cdt-management-linux-amd64.tar.gz.sha256)
+          python deploy/linux/smoke.py dist/linux/cdt-management-linux-amd64.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: cdt-management-linux-amd64
-          path: dist/linux/cdt-management-linux-amd64.tar.gz
+          path: |
+            dist/linux/cdt-management-linux-amd64.tar.gz
+            dist/linux/cdt-management-linux-amd64.tar.gz.sha256
           if-no-files-found: error
-
-  # 打 v* 标签时自动建同名发行版，正文直接取 tag 的变更说明（annotated tag 的 message）。
-  release:
-    needs: [image, linux-binary]
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # 完整拉取历史与全部 tag 对象，配合下面显式重拉 annotated tag 使用
-          fetch-depth: 0
-
-      - name: 读取标签变更说明
-        id: notes
-        run: |
-          # checkout 会把触发本次构建的 tag 覆盖成指向 commit 的轻量引用（annotated
-          # tag 被解引用），%(contents) 就会读到 commit message 而非 tag 说明。所以
-          # 这里显式强制重拉一次 annotated tag 对象。
-          git fetch --force origin "+refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}"
-          # 取 annotated tag 的 message，去掉第一行版本号（Release name 已含版本号）
-          body="$(git for-each-ref "refs/tags/${{ github.ref_name }}" --format='%(contents)' | tail -n +2 | sed '/./,$!d')"
-          # 多行安全地写入 output
-          {
-            echo 'body<<EOF'
-            echo "$body"
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: cdt-management-linux-amd64
-          path: dist/release
-
-      - name: 创建发行版并附加 Linux 发布包
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          body: ${{ steps.notes.outputs.body }}
-          fail_on_unmatched_files: true
-          files: dist/release/cdt-management-linux-amd64.tar.gz

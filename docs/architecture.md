@@ -204,7 +204,7 @@ O(n) 且无状态。`anchor_at` 是唯一需要持久化的东西 —— 手动�
 | `keepalive_rest:{server_id}` | 已记过「单机保活窗口暂停」，休止时段内不再重复记 |
 | `keepalive_rest_fail:{server_id}` | 休止时段停机失败只记一次，下一轮继续重试但不刷屏 |
 
-标记落库而不是内存，容器重启后不会重复推送。
+标记存入数据库，服务重启后不会重复推送。
 
 开关机的去重靠状态判断而不是标记：`status != Running` 才 Start，`status != Stopped` 才 Stop。阿里云那边状态是真相，所以不需要额外记「已经发过启动指令」。处于 `Starting/Stopping` 这类过渡态时不下发新指令，只等它落地。
 
@@ -346,6 +346,6 @@ idle → starting（已下发开机、等 Running）
 
 ## 为什么是 Python 不是 Go
 
-交付这台机器上没有 Go 工具链，无法编译验证。Python 能本地把「初始化 → 建机器 → 建组 → 对账 → 结算 → 通知文案」整条链路跑通再交付，风险更可控。运行时是 `uvicorn + SQLite`，单容器无外部依赖，镜像基于 `python:3.13-slim`。
+后端用 Python 验证初始化、实例和换班组管理、对账、结算与通知链路。Linux amd64 发布包包含 Python 运行库、Uvicorn、SQLite 和前端资源，解压后可直接启动。
 
 `CDT_DRY_RUN=1` 会在内存里模拟实例状态流转（停止 → 启动中 → 运行），配合 `scripts/smoke_test.py` 可以完整验证换班流程而不碰真实阿里云。

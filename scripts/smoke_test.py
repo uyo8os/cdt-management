@@ -624,6 +624,9 @@ check("开关能读回", settings_body.get("billing_enabled") is True, str(setti
 print("\n== 18. DNS 记录与绑定 ==")
 # 记录名仍然由设置维护（DNS 页负责加删与绑定），先确保有两条
 call("POST", "/api/v1/settings", {"ddns": {"records": ["cdt.example.com", "cdn.example.com"]}})
+# 建组时已绑定第一条记录，先解绑再验证未绑定的行为。
+status, body = call("POST", "/api/v1/dns/records/cdt.example.com/bind", {"kind": "", "id": 0})
+check("清除换班场景的 DNS 绑定", status == 200, str(body)[:200])
 status, body = call("GET", "/api/v1/dns")
 check("DNS 列表可读", status == 200 and len(body.get("records", [])) == 2, str(body)[:200])
 check("没绑的记录状态是 unbound", all(r["state"] == "unbound" for r in body["records"]), str(body)[:200])

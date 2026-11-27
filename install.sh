@@ -1,286 +1,183 @@
 #!/usr/bin/env bash
-# CDT-Management 一键安装（内部走 docker run，不需要 docker compose 插件）
-#
-#   curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | bash
-#
-# 可覆盖的变量：
-#   PORT=18282            宿主机端口，默认 8282
-#   DIR=/srv/cdt          数据目录，默认 /opt/docker/cdt-management
-#   NO_DOCKER_INSTALL=1   没装 Docker 时不要自动装，直接报错退出
-#   FORCE=1               已是最新版本也强制重建容器
-#   IMAGE=...             自备镜像地址（默认 ghcr.io/beacherz/cdt-management:latest）
-#   UNINSTALL=1           卸载本项目（容器、镜像、数据目录一起删，要确认）
-#   UNINSTALL=docker      连 Docker 一起卸
-#
-# 已装过时重跑同一条命令，会先在终端里选：1 检查更新 / 2 卸载 / 3 卸载并卸 Docker。
-# 非交互环境（没有终端）不询问，直接比对版本升级。
+# 安装或升级 Linux amd64 原生版。可通过 PORT 和 DIR 设置端口和数据目录。
 set -euo pipefail
 
-IMAGE="${IMAGE:-ghcr.io/beacherz/cdt-management:latest}"
-NAME="cdt-management"
-PORT="${PORT:-8282}"
-DIR="${DIR:-/opt/docker/cdt-management}"
-VER_LABEL="cn.cdt-management.version"
+service=cdt-management
+install_dir=/opt/cdt-management
+unit_file=/etc/systemd/system/cdt-management.service
+env_file=/etc/cdt-management.env
+default_data=/var/lib/cdt-management
+archive=cdt-management-linux-amd64.tar.gz
+release=https://github.com/uyo8os/cdt-management/releases/latest/download
+port="${PORT:-}"
+data_dir="${DIR:-}"
 
-say() { printf '\033[32m==>\033[0m %s\n' "$*"; }
-warn() { printf '\033[33m[!]\033[0m %s\n' "$*"; }
-die() { printf '\033[31m错误:\033[0m %s\n' "$*" >&2; exit 1; }
+die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 
-# label 里是构建号（可能是 40 位 sha），终端里只显示前 8 位
-short() { printf '%s' "${1:-未知}" | cut -c1-8; }
-
-image_version() {
-    docker image inspect -f "{{index .Config.Labels \"$VER_LABEL\"}}" "$IMAGE" 2>/dev/null || true
-}
-
-container_version() {
-    docker inspect -f "{{index .Config.Labels \"$VER_LABEL\"}}" "$NAME" 2>/dev/null || true
-}
-
-public_ip() {
-    local ip u
-    for u in https://api.ipify.org https://ifconfig.me/ip https://ipinfo.io/ip; do
-        ip="$(curl -fsS --max-time 4 "$u" 2>/dev/null)" || continue
-        ip="$(printf '%s' "$ip" | tr -d '[:space:]')"
-        case "$ip" in
-            "" | *[!0-9.]*) continue ;;
-            *.*.*.*) printf '%s\n' "$ip"; return 0 ;;
-        esac
-    done
-    return 1
-}
-
-local_ip() {
-    local out ip
-    out="$(ip -4 route get 1.1.1.1 2>/dev/null)" || true
-    ip="$(printf '%s\n' "$out" | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n1)"
-    [ -n "$ip" ] || ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
-    printf '%s\n' "${ip:-127.0.0.1}"
-}
-
-show_url() {
-    local pub lan
-    pub="$(public_ip || true)"
-    lan="$(local_ip)"
-    say "内网：http://${lan}:${PORT}"
-    if [ -n "$pub" ]; then
-        say "公网：http://${pub}:${PORT}"
-    fi
-    URL_SHOWN=1
-}
-
-remove_project() {
-    # 防手滑：DIR 传成系统目录时直接拒绝，rm -rf 不能赌
-    case "$DIR" in
-        "" | "/" | "/root" | "/home" | "/etc" | "/usr" | "/var" | "/opt" | "/bin" | "/boot")
-            die "拒绝删除 $DIR：这不像项目数据目录，请用 DIR=/your/path 明确指定"
-            ;;
-    esac
-    if command -v docker >/dev/null 2>&1; then
-        say "删除容器 $NAME"
-        docker rm -f "$NAME" >/dev/null 2>&1 || true
-        # 镜像名去掉 tag 部分：localhost:5000/x/y:latest 要留 registry 的端口，
-        # 所以不能简单按第一个冒号切。
-        case "$IMAGE" in
-            *@*) repo="${IMAGE%@*}" ;;
-            *:*) repo="${IMAGE%:*}" ;;
-            *) repo="$IMAGE" ;;
-        esac
-        say "删除镜像 $repo"
-        # 镜像在本地可能挂着多个 tag（比如用户手动 pull 过 :1.1.12）。这时
-        # `docker rmi <单个 tag>` 会以「image is referenced in multiple
-        # repositories」失败退出；错误再被吞掉，镜像就留在本地了 —— 下次安装的
-        # docker pull 直接命中缓存、一个字节都不下载，GHCR 那边也就统计不到。
-        # 所以按仓库名把所有本地 tag 一起清掉，而不是只删 $IMAGE 那一个。
-        docker rmi -f "$IMAGE" >/dev/null 2>&1 || true
-        docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null |
-            { grep -F "${repo}:" || true; } |
-            while read -r ref; do
-                docker rmi -f "$ref" >/dev/null 2>&1 || true
-            done
-        # 删完自检：还留着就明确告警，别静默当成功
-        left="$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null |
-            { grep -F "${repo}:" || true; })"
-        if [ -n "$left" ]; then
-            warn "镜像没删干净，下次安装会命中本地缓存、不会重新下载："
-            printf '%s\n' "$left" | sed 's/^/      /'
-            warn "手动清理：docker rmi -f $(printf '%s' "$left" | tr '\n' ' ')"
-        fi
-    else
-        say "没装 Docker，跳过容器和镜像"
-    fi
-    say "删除数据目录 $DIR"
-    rm -rf "$DIR"
-}
-
-tty_ok() { (: < /dev/tty) 2>/dev/null; }
-
-confirm_or_die() {
-    [ "${CONFIRM:-}" = "yes" ] && return 0
-    if tty_ok; then
-        printf '确认请输入 yes：'
-        answer=""
-        read -r answer 2>/dev/null < /dev/tty || answer=""
-        [ "$answer" = "yes" ] || die "已取消，什么都没删"
-    else
-        die "非交互环境：确认请加 CONFIRM=yes"
-    fi
-}
-
-have_project() {
-    command -v docker >/dev/null 2>&1 || return 1
-    docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$NAME"
-}
-
-ask_action() {
-    local choice=""
-    printf '\n'
-    say "检测到已安装 $NAME"
-    show_url
-    printf '\n'
-    printf '  1) 检查更新（默认）\n  2) 卸载本项目：容器、镜像和数据一起删\n  3) 全部卸载：连 Docker 也一起卸\n'
-    printf '请选择 [1-3]，10 秒不选默认 1：'
-    read -r -t 10 choice 2>/dev/null < /dev/tty || choice=""
-    case "$choice" in
-        2)
-            printf '\n'
-            say "会删掉容器、镜像和数据目录 $DIR，删了没法恢复"
-            confirm_or_die
-            remove_project
-            exit 0
-            ;;
-        3)
-            uninstall_docker
-            exit 0
-            ;;
-    esac
-}
-
-uninstall_docker() {
-    printf '\n'
-    say "接下来会卸载 Docker 引擎并删除 /var/lib/docker"
-    say "本机所有容器、镜像、卷都会没，不只是本项目"
-    say "本项目的数据目录 $DIR 也会一起删，删了没法恢复"
-    confirm_or_die
-    remove_project
-    say "卸载 Docker 引擎"
-    if command -v apt-get >/dev/null 2>&1; then
-        apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin \
-            docker-compose-plugin docker.io docker-doc docker-compose podman-docker containerd runc \
-            >/dev/null 2>&1 || true
-        apt-get autoremove -y >/dev/null 2>&1 || true
-    elif command -v dnf >/dev/null 2>&1; then
-        dnf remove -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin \
-            docker-compose-plugin docker.io >/dev/null 2>&1 || true
-    elif command -v yum >/dev/null 2>&1; then
-        yum remove -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin \
-            docker-compose-plugin docker.io >/dev/null 2>&1 || true
-    else
-        say "没认出包管理器，Docker 引擎需要手动卸"
-    fi
-    rm -rf /var/lib/docker /var/lib/containerd
-    say "Docker 已卸载"
-}
-
-# 装/卸 Docker 和写数据目录都要 root
-[ "$(id -u)" -eq 0 ] ||
-    die "请用 root 运行：curl -fsSL <本脚本地址> | sudo bash"
-
-case "${UNINSTALL:-0}" in
-    0) ;;
-    1 | project | yes)
-        say "卸载 CDT-Management"
-        say "会删掉容器、镜像和数据目录 $DIR，删了没法恢复"
-        confirm_or_die
-        remove_project
-        exit 0
-        ;;
-    docker | all)
-        say "卸载 CDT-Management 和 Docker"
-        uninstall_docker
-        exit 0
-        ;;
-    *)
-        die "UNINSTALL 只认 1 或 docker"
-        ;;
-esac
-
-if [ "${FORCE:-0}" != "1" ] && have_project && tty_ok; then
-    ask_action
+[[ ${UNINSTALL:-0} == 0 ]] ||
+  die "请使用卸载脚本 https://raw.githubusercontent.com/uyo8os/cdt-management/main/uninstall.sh"
+[[ $(id -u) == 0 ]] || die "请使用 sudo bash 运行安装脚本"
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die "需要 Linux amd64"
+[[ -d /run/systemd/system ]] || die "一键安装需要正在运行的 systemd，可改用发布包直接启动"
+umask 022
+if [[ ! $(getconf GNU_LIBC_VERSION 2>/dev/null) =~ ^glibc[[:space:]]([0-9]+)\.([0-9]+)$ ]] ||
+    (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 35) )); then
+  die "发布包需要 glibc 2.35 或更新版本"
+fi
+if [[ -n "$port" ]]; then
+  if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+    die "PORT 必须是 1 到 65535 的整数"
+  fi
+fi
+if [[ -n "$data_dir" ]]; then
+  [[ "$data_dir" == /* && ! "$data_dir" =~ [[:cntrl:]] ]] || die "DIR 必须是绝对路径"
+  data_dir=$(realpath -m -- "$data_dir")
+  case "$data_dir" in
+    /|"$install_dir"|"$install_dir/"*) die "DIR 必须是程序目录外的数据目录" ;;
+  esac
 fi
 
-if ! command -v docker >/dev/null 2>&1; then
-    if [ "${NO_DOCKER_INSTALL:-0}" = "1" ]; then
-        die "没装 Docker。手动装：https://docs.docker.com/engine/install/"
+mkdir -p -- /opt /run/lock
+exec 9>/run/lock/cdt-management-install.lock
+flock -x 9
+[[ ! -L "$install_dir" && ( ! -e "$install_dir" || -d "$install_dir" ) ]] ||
+  die "$install_dir 已存在且不是普通目录"
+[[ ! -e "$install_dir/data" && ! -L "$install_dir/data" ]] ||
+  die "程序目录含 data，请先将数据迁到独立目录再安装"
+
+work=$(mktemp -d /opt/.cdt-management.XXXXXXXX)
+applying=0
+new_installed=0
+was_active=0
+was_enabled=0
+config_changed=0
+
+restore_file() {
+  local backup=$1 target=$2
+  if [[ -e "$backup" || -L "$backup" ]]; then
+    cp -aT -- "$backup" "$target"
+  else
+    rm -f -- "$target"
+  fi
+}
+
+rollback() {
+  if [[ -e "$unit_file" ]]; then
+    systemctl stop "$service" || return 1
+  fi
+  if (( new_installed )); then
+    mv -T -- "$install_dir" "$work/failed" || return 1
+  fi
+  if [[ -d "$work/previous" ]]; then
+    mv -T -- "$work/previous" "$install_dir" || return 1
+  fi
+  if (( ! was_enabled )); then
+    systemctl disable "$service" >/dev/null 2>&1 || true
+  fi
+  restore_file "$work/unit.before" "$unit_file" || return 1
+  if (( config_changed )); then
+    restore_file "$work/env.before" "$env_file" || return 1
+  fi
+  systemctl daemon-reload || return 1
+  if (( was_active )); then
+    systemctl start "$service" || return 1
+  fi
+}
+
+cleanup() {
+  local result=$?
+  if (( result != 0 && applying )); then
+    if ! rollback; then
+      printf '恢复旧程序或服务失败，临时文件已保留在 %s。\n' "$work" >&2
+      return "$result"
     fi
-    say "没检测到 Docker，开始自动安装（官方脚本）"
-    curl -fsSL https://get.docker.com | sh ||
-        die "Docker 自动安装失败。手动装：https://docs.docker.com/engine/install/"
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl enable --now docker >/dev/null 2>&1 || true
-    fi
-    command -v docker >/dev/null 2>&1 ||
-        die "装完了但找不到 docker 命令，重开终端再跑一次。"
+    printf '启动失败，已恢复原程序文件和配置。可用 journalctl -u %s 查看日志。\n' "$service" >&2
+  fi
+  rm -rf -- "$work"
+  return "$result"
+}
+trap cleanup EXIT
+
+download() {
+  curl --fail --silent --show-error --location --retry 2 --connect-timeout 10 --max-time 300 \
+    "$release/$1" -o "$2"
+}
+
+download "$archive.sha256" "$work/checksum"
+read -r expected filename < "$work/checksum"
+[[ "$expected" =~ ^[0-9a-f]{64}$ && "$filename" == "$archive" ]] || die "发布包校验文件无效"
+
+if [[ "${FORCE:-0}" != 1 && -z "$port" && -z "$data_dir" && -x "$install_dir/cdt-management" &&
+      -f "$install_dir/.release-sha256" && $(cat -- "$install_dir/.release-sha256") == "$expected" ]]; then
+  systemctl enable --now "$service"
+  printf '已是最新版本，服务 %s 已启动。\n' "$service"
+  exit 0
 fi
 
-docker info >/dev/null 2>&1 ||
-    die "Docker 没在运行。先 systemctl start docker，再重跑。"
+download "$archive" "$work/$archive"
+digest=$(sha256sum "$work/$archive")
+[[ "${digest%% *}" == "$expected" ]] || die "发布包 SHA-256 校验失败，请重试"
+tar --no-same-owner --no-same-permissions -xzf "$work/$archive" -C "$work"
+bundle="$work/cdt-management"
+[[ -x "$bundle/cdt-management" && -d "$bundle/_internal" && -f "$bundle/$service.service" ]] ||
+  die "发布包缺少可执行文件、运行库或服务文件"
+printf '%s\n' "$expected" > "$bundle/.release-sha256"
 
-say "拉取镜像"
-if ! docker pull "$IMAGE"; then
-    warn "从 ghcr.io 拉取失败（国内网络常见），改用 Docker Hub 同名镜像"
-    IMAGE="${DOCKERHUB_IMAGE:-beacherz/cdt-management:latest}"
-    docker pull "$IMAGE" || die "镜像拉取失败。可以自己 build（见 README），或用 IMAGE=你的镜像地址 重跑。"
+if ! id "$service" >/dev/null 2>&1; then
+  useradd --system --user-group --home-dir "$default_data" --shell /usr/sbin/nologin "$service"
 fi
-LATEST="$(image_version)"
-
-if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then
-    CUR="$(container_version)"
-    RUNNING="$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || echo false)"
-    if [ "${FORCE:-0}" != "1" ] && [ -n "$CUR" ] && [ "$CUR" = "$LATEST" ] && [ "$RUNNING" = "true" ]; then
-        say "已安装，当前构建 $(short "$CUR")，已是最新，容器不动（要强制重建加 FORCE=1）"
-        [ -n "${URL_SHOWN:-}" ] || show_url
-        exit 0
-    fi
-    say "已安装：当前 $(short "$CUR") → 最新 $(short "$LATEST")，开始升级"
-    docker rm -f "$NAME" >/dev/null
+if [[ -n "$data_dir" && "$data_dir" != "$default_data" ]]; then
+  if [[ ! -e "$data_dir" ]]; then
+    install -d -m 0750 -o "$service" -g "$service" -- "$data_dir"
+  fi
+  if [[ ! -d "$data_dir" ]] || ! runuser -u "$service" -- test -w "$data_dir"; then
+    die "数据目录 $data_dir 需要允许 $service 用户读写"
+  fi
 fi
 
-say "数据目录：$DIR"
-mkdir -p "$DIR"
-# 容器入口会自己把 /data 交给运行用户，这里先做一遍只是双保险：
-# 万一镜像被换成了旧版本、或者宿主机是 NFS 这种容器内改不动属主的挂载，能提前兜住。
-chown -R 10001:10001 "$DIR" 2>/dev/null ||
-    warn "改不了 $DIR 的属主，交给容器自己处理；若仍报权限错误，手动执行：sudo chown -R 10001:10001 $DIR"
-
-say "启动容器"
-if ! docker run -d --name "$NAME" --restart unless-stopped \
-    --init \
-    --log-opt max-size=10m --log-opt max-file=3 \
-    -p "${PORT}:8080" \
-    -e TZ=Asia/Shanghai \
-    -e CDT_DATA_DIR=/data \
-    -v "${DIR}:/data" \
-    "$IMAGE" >/dev/null; then
-    die "容器没起来。多半是端口 ${PORT} 被占用：换一个端口重跑，例如 PORT=18282"
+if [[ -f "$unit_file" ]]; then
+  cp -aT -- "$unit_file" "$work/unit.before"
 fi
-
-say "等待面板响应"
-ready=0
-for _ in $(seq 1 40); do
-    # 走 --noproxy，免得宿主机设了 http_proxy 把本地探活也代理走
-    if curl -fsS --noproxy '*' "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
-        ready=1
-        break
-    fi
-    sleep 1
-done
-
-if [ "$ready" = 1 ]; then
-    say "装好了，构建 $(short "$LATEST")"
-    show_url
-    say "首次打开会引导设置管理员账号"
-    say "重跑这条命令可以升级或卸载"
-else
-    say "容器已启动，但 40 秒内没等到响应。看日志：docker logs $NAME"
+if [[ -n "$port" || -n "$data_dir" ]]; then
+  config_changed=1
+  touch "$work/env.after"
+  if [[ -f "$env_file" ]]; then
+    cp -aT -- "$env_file" "$work/env.before"
+    awk -v port="$port" -v dir="${data_dir:+1}" '
+      port != "" && /^[[:space:]]*CDT_LISTEN_PORT[[:space:]]*=/ { next }
+      dir != "" && /^[[:space:]]*CDT_DATA_DIR[[:space:]]*=/ { next }
+      { print }
+    ' "$env_file" > "$work/env.after"
+  fi
+  if [[ -n "$port" ]]; then
+    printf 'CDT_LISTEN_PORT=%s\n' "$port" >> "$work/env.after"
+  fi
+  if [[ -n "$data_dir" ]]; then
+    escaped="${data_dir//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    printf 'CDT_DATA_DIR="%s"\n' "$escaped" >> "$work/env.after"
+  fi
 fi
+if systemctl is-enabled --quiet "$service"; then
+  was_enabled=1
+fi
+if systemctl is-active --quiet "$service"; then
+  was_active=1
+fi
+if (( was_active )) || [[ -e "$unit_file" ]]; then
+  systemctl stop "$service"
+fi
+applying=1
+if [[ -d "$install_dir" ]]; then
+  mv -T -- "$install_dir" "$work/previous"
+fi
+mv -T -- "$bundle" "$install_dir"
+new_installed=1
+install -m 0644 -- "$install_dir/$service.service" "$unit_file"
+if (( config_changed )); then
+  install -m 0600 -- "$work/env.after" "$env_file"
+fi
+systemctl daemon-reload
+systemctl start "$service"
+systemctl enable "$service"
+printf '安装完成，服务 %s 已启动。默认端口 8282，端口覆盖见 %s。\n' "$service" "$env_file"
