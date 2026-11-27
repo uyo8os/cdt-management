@@ -38,7 +38,7 @@ def project_version() -> str:
 
 
 def output(*command: str) -> str:
-    return subprocess.check_output(command, cwd=ROOT, text=True).strip()
+    return subprocess.check_output(command, cwd=ROOT, encoding="utf-8").strip()
 
 
 def remote_tag_commit(tag: str) -> str | None:
@@ -49,6 +49,21 @@ def remote_tag_commit(tag: str) -> str | None:
         sha, name = line.split("\t")
         refs[name] = sha
     return refs.get(peeled, refs.get(ref))
+
+
+def release_notes(tag: str, commit: str, existing_tag: bool) -> str:
+    if not existing_tag:
+        return output("git", "show", "--no-patch", "--no-show-signature", "--format=%B", commit)
+
+    notes_ref = f"refs/cdt-release/{tag}"
+    output("git", "fetch", "--no-tags", "origin", f"refs/tags/{tag}:{notes_ref}")
+    if output("git", "rev-parse", f"{notes_ref}^{{commit}}") != commit:
+        raise ValueError(f"读取发布说明时发现标签 {tag} 的目标已变化")
+
+    notes, _, signature = output(
+        "git", "for-each-ref", "--format=%(contents)%00%(contents:signature)", notes_ref,
+    ).partition("\0")
+    return notes.rstrip().removesuffix(signature).rstrip() if signature else notes.rstrip()
 
 
 def release_assets(archive: Path | None) -> tuple[Path, Path]:
@@ -83,7 +98,7 @@ def main() -> None:
     else:
         raise ValueError("请推送版本标签或在 Actions 中选择分支手动发布")
     if not re.fullmatch(rf"v{SEMVER}", tag):
-        raise ValueError("版本标签必须符合 vX.Y.Z 格式，例如 v1.8.2")
+        raise ValueError("版本标签必须符合 vX.Y.Z 格式")
     if tag != f"v{version}":
         raise ValueError(f"标签 {tag} 与程序版本 {version} 不一致")
 
@@ -113,6 +128,7 @@ def main() -> None:
         return
 
     archive, checksum = release_assets(args.asset)
+    notes = release_notes(tag, commit, tagged_commit is not None)
     if tagged_commit is None:
         subprocess.run(
             ["gh", "api", "--method", "POST", "--silent", f"repos/{repository}/git/refs",
@@ -123,8 +139,8 @@ def main() -> None:
     # GitHub CLI uploads the asset to a draft before publishing it as Latest.
     subprocess.run(
         ["gh", "release", "create", tag, str(archive), str(checksum), "--repo", repository,
-         "--verify-tag", "--title", tag, "--notes-from-tag", "--latest"],
-        cwd=ROOT, check=True,
+         "--verify-tag", "--title", tag, "--notes-file", "-", "--latest"],
+        cwd=ROOT, input=notes, encoding="utf-8", check=True,
     )
 
 

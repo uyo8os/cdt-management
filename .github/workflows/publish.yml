@@ -9,7 +9,7 @@ on:
         description: Stable version tag (vX.Y.Z)
         type: string
         required: true
-        default: 'v1.8.2'
+        default: 'v1.8.3'
 
 # Serialize releases to prevent concurrent writes to tags and Latest.
 concurrency:

@@ -201,18 +201,20 @@ curl -fsSL https://raw.githubusercontent.com/uyo8os/cdt-management/main/uninstal
 
 ### 修改版本号
 
-以 `1.8.3` 为例，修改 `app/settings.py` 中的 `VERSION`，再运行下面的命令，让 npm 同步更新 `web/package.json` 和 `web/package-lock.json`。
+以 `1.8.4` 为例，修改 `app/settings.py` 中的 `VERSION`，再运行下面的命令，让 npm 同步更新 `web/package.json` 和 `web/package-lock.json`。
 
 ```bash
-npm --prefix web version 1.8.3 --no-git-tag-version
+npm --prefix web version 1.8.4 --no-git-tag-version
 ```
 
-把 `.github/workflows/publish.yml` 中 `version_tag` 的 `default` 改成 `'v1.8.3'`，运行 `python scripts/publish_release.py version` 校验。发布所选的分支或标签需包含这些版本改动。
+把 `.github/workflows/publish.yml` 中 `version_tag` 的 `default` 改成 `'v1.8.4'`，运行 `python scripts/publish_release.py version` 校验。发布所选的分支或标签需包含这些版本改动。
 
 ### 触发发布
 
-- **标签发布**。在要发布的提交上打 `vX.Y.Z` 标签，并推送该标签。例如 `git tag -a v1.8.3 -m 'v1.8.3'`，再运行 `git push origin v1.8.3`。注解标签的说明会进入 Release 正文。
+- **标签发布**。在要发布的提交上打 `vX.Y.Z` 标签，并推送该标签。例如 `git tag -a v1.8.4 -m 'v1.8.4'`，再运行 `git push origin v1.8.4`。注解标签的说明会进入 Release 正文。
 - **手动发布**。在 GitHub 打开 **Actions → Publish release → Run workflow**，选择分支，填写 **Stable version tag (vX.Y.Z)**。工作流会在需要时创建指向所选提交的标签。已有标签指向其他提交、对应 Release 已存在（含草稿），或输入与项目版本不一致时，运行会报错停止。
+
+如果一次发布已创建标签，随后需要从新的修复提交发布，请提高补丁版本并用新标签运行。GitHub 的 **Re-run jobs** 会沿用原运行的提交。
 
 ### GitHub 后台与 Secrets
 
