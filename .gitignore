@@ -8,6 +8,7 @@ data/
 *.db-shm
 master.key
 app/static/
+/dist/
 web/node_modules/
 web/dist/
 .env

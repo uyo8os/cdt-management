@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 APP_NAME = "cdt-management"
@@ -121,8 +122,11 @@ def ensure_dirs() -> None:
         # 正常路径下 docker-entrypoint.py 已经把属主修好了，走到这里基本是
         # 只读挂载、NFS root_squash，或者有人绕过了入口脚本直接跑 app.main。
         uid = os.getuid() if hasattr(os, "getuid") else "?"
+        error = f"数据目录 {DATA_DIR} 不可写（当前 uid {uid}，{type(exc).__name__}: {exc}）。"
+        if getattr(sys, "frozen", False):
+            raise RuntimeError(f"{error}\n请将 CDT_DATA_DIR 指向当前运行用户可写的目录。") from exc
         raise RuntimeError(
-            f"数据目录 {DATA_DIR} 不可写（当前 uid {uid}，{type(exc).__name__}: {exc}）。\n"
+            f"{error}\n"
             "容器里的应用以非 root 运行，挂载进来的宿主机目录必须让它可写。三种解法挑一个：\n"
             f"  1) sudo chown -R 10001:10001 {DATA_DIR}\n"
             "  2) docker run -e PUID=$(id -u) -e PGID=$(id -g) ...（按宿主机用户身份跑，不动权限）\n"

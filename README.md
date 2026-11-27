@@ -1,6 +1,6 @@
 # CDT-Management
 
-**Docker 搭建的网页管理面板：阿里云 CDT 实例的单机保活 + 多机联合换班 + 多机流量均衡 + DDNS + 通知。**
+**阿里云 CDT 实例的网页管理面板，支持单机保活、多机联合换班、多机流量均衡、DDNS 和通知。**
 
 四个模块各管一段，互不干扰：
 
@@ -156,7 +156,19 @@
 
 **目的**：换班、故障转移、熔断、超限停机、均衡切换、抢占恢复、异常与每日报告都会推送，不用盯面板。
 
-## 🚀快速开始
+## 🐧 Linux 原生部署
+
+Linux x86_64 服务器可从 [GitHub Releases](https://github.com/BeacherZ/cdt-management/releases) 下载 `cdt-management-linux-amd64.tar.gz`，解压后直接启动。
+
+```bash
+tar -xzf cdt-management-linux-amd64.tar.gz
+cd cdt-management
+./cdt-management
+```
+
+访问 `http://你的地址:8282` 创建管理员。发布目录自带后端运行库和前端资源，服务器无需安装 Docker、Python 或 Node.js。默认数据写入与可执行文件同级的 `data/`。兼容范围、开机自启、升级和存量数据迁移见 [Linux 部署指南](docs/linux-deployment.md)。
+
+## 🚀 Docker 快速开始
 
 三种装法任选。默认数据目录 `/opt/docker/cdt-management`，宿主机 `8282` 映射容器 `8080`。
 
