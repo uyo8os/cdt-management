@@ -22,7 +22,7 @@
 
 ## 🖥️界面
 
-浅色 / 深色（`设置 → 常规设置 → 外观`，点击查看大图）
+「绿色沉浸」和实验性「蓝色玻璃」均支持浅色、深色和跟随系统，可在 `设置 → 常规设置 → 外观` 切换。
 
 <p align="center">
   <a href="docs/screenshots/02-dashboard.png"><img src="docs/screenshots/02-dashboard.png" width="48.2%" alt="运行概览（浅色）"></a>
@@ -55,7 +55,7 @@
 >
 > **均衡组故障转移两种**：当班流量到阈值，交给用量最少的成员；接替的成员 3 次拉不起来，换下一个。
 >
-> **统计口径**：流量取自 `cdt:ListCdtInternetTraffic`，按流量包合计。CDT 免费额度按账号分两个池（中国内地 / 非中国内地，含中国香港），同账号同池的实例共用这一份额度，读到的也是同一个数字（跨地域同样合并计算）。实例配额默认取所在地域的池额度、以阿里云控制台为准，可手动修改。
+> **统计口径**：流量取自 `cdt:ListCdtInternetTraffic`，按流量包合计。CDT 免费额度按账号分两个池（中国内地 / 非中国内地，含中国香港），同账号同池的实例共用这一份额度。实例配额默认取所在地域的池额度、以阿里云控制台为准，可手动修改。
 
 </details>
 
@@ -201,10 +201,11 @@ curl -fsSL https://raw.githubusercontent.com/uyo8os/cdt-management/main/uninstal
 
 ### 修改版本号
 
-以 `1.8.4` 为例，修改 `app/settings.py` 中的 `VERSION`，再运行下面的命令，让 npm 同步更新 `web/package.json` 和 `web/package-lock.json`。
+以 `1.8.4` 为例，修改 `app/settings.py` 中的 `VERSION`，再运行下面的命令，让 npm 同步更新两套前端的版本。
 
 ```bash
 npm --prefix web version 1.8.4 --no-git-tag-version
+npm --prefix web-glass version 1.8.4 --no-git-tag-version
 ```
 
 把 `.github/workflows/publish.yml` 中 `version_tag` 的 `default` 改成 `'v1.8.4'`，运行 `python scripts/publish_release.py version` 校验。发布所选的分支或标签需包含这些版本改动。

@@ -21,16 +21,19 @@ def project_version() -> str:
         raise ValueError("app/settings.py 的 VERSION 必须是 X.Y.Z")
     version = match[1]
 
-    package = json.loads((ROOT / "web/package.json").read_text(encoding="utf-8"))
-    lockfile = json.loads((ROOT / "web/package-lock.json").read_text(encoding="utf-8"))
     workflow = (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
     default = re.search(rf"^[ \t]+default:[ \t]+['\"]?(v{SEMVER})['\"]?[ \t]*$", workflow, re.MULTILINE)
     versions = {
-        "web/package.json": package["version"],
-        "web/package-lock.json": lockfile["version"],
-        "web/package-lock.json 根包": lockfile["packages"][""]["version"],
         "Publish release 默认标签": default[1].removeprefix("v") if default else None,
     }
+    for frontend in ("web", "web-glass"):
+        package_path = f"{frontend}/package.json"
+        lockfile_path = f"{frontend}/package-lock.json"
+        package = json.loads((ROOT / package_path).read_text(encoding="utf-8"))
+        lockfile = json.loads((ROOT / lockfile_path).read_text(encoding="utf-8"))
+        versions[package_path] = package["version"]
+        versions[lockfile_path] = lockfile["version"]
+        versions[f"{lockfile_path} 根包"] = lockfile["packages"][""]["version"]
     mismatches = [f"{name}={value!r}" for name, value in versions.items() if value != version]
     if mismatches:
         raise ValueError(f"版本不一致。app/settings.py 为 {version}，请同步 {', '.join(mismatches)}")

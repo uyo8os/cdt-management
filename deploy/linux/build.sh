@@ -24,6 +24,8 @@ trap cleanup EXIT
 
 npm --prefix "$project_dir/web" ci --ignore-scripts
 npm --prefix "$project_dir/web" run build -- --outDir "$work_dir/static"
+npm --prefix "$project_dir/web-glass" ci --ignore-scripts
+npm --prefix "$project_dir/web-glass" run build -- --outDir "$work_dir/static/glass"
 
 "${CDT_BUILD_PYTHON:-python3.13}" -m venv "$work_dir/venv"
 python="$work_dir/venv/bin/python"

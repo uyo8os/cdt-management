@@ -26,6 +26,20 @@ def fetch(opener, url: str, payload: dict | None = None, csrf: str = "") -> byte
         return response.read()
 
 
+def check_frontend(opener, url: str, skin: str) -> None:
+    html = fetch(opener, url + "/").decode("utf-8")
+    assert f'window.__BOOT_SKIN__="{skin}"' in html, skin
+    prefix = "/glass/assets/" if skin == "glass" else "/assets/"
+    for extension in ("js", "css"):
+        asset = re.search(rf'"({prefix}[^" ]+\.{extension})"', html)
+        assert asset, f"{skin} 首页缺少 {extension} 资源"
+        content = fetch(opener, url + asset[1])
+        assert content and content != html.encode("utf-8"), asset[1]
+    if skin == "glass":
+        image = fetch(opener, url + "/glass/bg-blossom.webp")
+        assert image[8:12] == b"WEBP", "蓝色玻璃背景图加载失败"
+
+
 @contextmanager
 def running_app(bundle: Path, work_dir: Path, env: dict[str, str]):
     executable = bundle / "cdt-management"
@@ -108,13 +122,7 @@ def smoke(bundle: Path, work_dir: Path) -> None:
         assert (bundle / "_internal" / name).stat().st_size > 0, name
 
     with running_app(bundle, work_dir, env):
-        html = fetch(opener, url + "/").decode()
-        for extension in ("js", "css"):
-            asset = re.search(rf'"(/assets/[^" ]+\.{extension})"', html)
-            assert asset, f"首页缺少 {extension} 资源"
-            content = fetch(opener, url + asset[1])
-            assert content and content != html.encode(), asset[1]
-        print("首页与静态资源通过")
+        check_frontend(opener, url, "classic")
 
         admin = {"username": "release-smoke", "password": "release-smoke-password"}
         assert json.loads(fetch(opener, url + "/api/v1/setup", admin))["ok"]
@@ -122,8 +130,10 @@ def smoke(bundle: Path, work_dir: Path) -> None:
         settings = json.loads(fetch(opener, url + "/api/v1/settings"))
         assert settings["sdk_ready"] and settings["dry_run"], settings
         csrf_token = next(cookie.value for cookie in cookies if cookie.name == "cdt_mgmt_csrf")
-        payload = {"timezone": "America/Phoenix"}
+        payload = {"timezone": "America/Phoenix", "skin": "glass"}
         fetch(opener, url + "/api/v1/settings", payload, csrf_token)
+        check_frontend(opener, url, "glass")
+        print("两套主题的首页和静态资源通过")
         print("初始化、登录、SDK 和证书文件通过")
 
     for filename in ("cdt-management.db", "master.key"):

@@ -37,7 +37,9 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            web/package-lock.json
+            web-glass/package-lock.json
       - name: 校验项目版本
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -65,6 +67,8 @@ jobs:
         run: |
           npm --prefix web ci --ignore-scripts
           npm --prefix web run build
+          npm --prefix web-glass ci --ignore-scripts
+          npm --prefix web-glass run build
           export CDT_DATA_DIR
           CDT_DATA_DIR=$(mktemp -d "$RUNNER_TEMP/cdt-smoke.XXXXXXXX")
           python -m app.main &
@@ -85,7 +89,9 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            web/package-lock.json
+            web-glass/package-lock.json
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
