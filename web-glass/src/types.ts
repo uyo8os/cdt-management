@@ -3,6 +3,9 @@ export type SiteType = 'china' | 'international'
 /** 停机模式：节省停机（不计规格费）/ 普通停机（照常收规格费） */
 export type StopMode = 'StopCharging' | 'Stop'
 
+/** 每台实例固定使用的 SDK User-Agent 设备环境；null 表示 SDK 系统默认。 */
+export type UserAgentProfile = { kernel: string; arch: string; python: string }
+
 /** 服务器被哪个自动化流程托管；null 表示闲散机器，可随时手动开关机 */
 export type Managed = {
   kind: 'keepalive' | 'group' | 'balance'
@@ -91,6 +94,7 @@ export type Server = {
     password_configured: boolean
     read_error: string
   } | null
+  user_agent?: UserAgentProfile | null
   managed?: Managed | null
   billing: Billing
   /** 绑定的 DNS 域名；空串 = 没占任何记录 */

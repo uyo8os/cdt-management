@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-from . import aliyun, db, security
+from . import aliyun, db, security, user_agent
 
 # 事件进度是「读-改-写」三段：对账线程与事件确认线程会同时追加同一条事件的进度，
 # 无锁会丢更新。这把锁只保护进程内这两条后台线程的互斥（架构是单进程多线程）。
@@ -179,12 +179,15 @@ def is_session_revoked(token_id: str) -> bool:
 
 _PROXY_COLUMNS = "proxy_host, proxy_port, proxy_username, proxy_password"
 _NO_PROXY = ("", 0, "", "")
+_UA_COLUMNS = "ua_mode, ua_kernel, ua_arch, ua_python"
+_SYSTEM_UA = ("system", "", "", "")
 
 SERVER_COLUMNS = (
     "id, label, access_key_id, access_key_secret, region_id, site, instance_id, "
     "quota_gb, threshold_gb, remark, traffic_used, instance_status, stop_mode, stopped_mode, "
     "public_ip, traffic_checked_at, status_checked_at, monthly_cost, balance_amount, "
-    f"billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order, {_PROXY_COLUMNS}"
+    f"billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order, "
+    f"{_PROXY_COLUMNS}, {_UA_COLUMNS}"
 )
 
 # 站点取值只有两个；其余一律归一到中国站，避免脏数据流到 endpoint 解析里
@@ -271,12 +274,42 @@ def _server_proxy(
     return proxy
 
 
+def _user_agent_columns(payload: dict[str, Any], existing: Any) -> tuple[str, str, str, str]:
+    saved = tuple(existing[col] for col in _UA_COLUMNS.split(", ")) if existing else _SYSTEM_UA
+    if "user_agent" not in payload:
+        if existing:
+            return saved
+        profile = user_agent.random_profile()
+    else:
+        value = payload["user_agent"]
+        if value is None:
+            return _SYSTEM_UA
+        if not isinstance(value, dict):
+            raise ValueError("User-Agent 配置必须是预设组合")
+        if value.get("mode", "fixed") != "fixed":
+            raise ValueError("请先选定 User-Agent 预设，再提交具体组合")
+        proposed = {key: value.get(key) for key in ("kernel", "arch", "python")}
+        # 预设池将来可能更新：保存过的旧组合仍允许原样保留和编辑其它字段。
+        profile = proposed if proposed == _profile_from_columns(saved) else user_agent.validate(proposed)
+    return "fixed", profile["kernel"], profile["arch"], profile["python"]
+
+
+def _profile_from_columns(columns: tuple[str, str, str, str]) -> dict[str, str] | None:
+    mode, kernel, arch, python = columns
+    if mode != "fixed" or not all((kernel, arch, python)):
+        return None
+    return {"kernel": kernel, "arch": arch, "python": python}
+
+
 def _server_row(row: Any, decrypt_secret: bool = False) -> dict[str, Any]:
     item = dict(row)
     item["site"] = normalize_site(item.get("site"))
     item["stop_mode"] = normalize_stop_mode(item.get("stop_mode"))
     item["proxy"] = _server_proxy(
         *(item.pop(col) for col in _PROXY_COLUMNS.split(", ")), for_client=decrypt_secret
+    )
+    item["user_agent"] = _profile_from_columns(
+        tuple(item.pop(col) for col in _UA_COLUMNS.split(", "))
     )
     secret = item.pop("access_key_secret", "") or ""
     item["secret_configured"] = bool(secret)
@@ -357,7 +390,7 @@ def _server_settings(server_id: int) -> Any:
         return None
     existing = db.query_one(
         "SELECT access_key_id, access_key_secret, site, instance_id, stop_mode, "
-        f"region_id, quota_gb, threshold_gb, {_PROXY_COLUMNS} FROM servers WHERE id=?",
+        f"region_id, quota_gb, threshold_gb, {_PROXY_COLUMNS}, {_UA_COLUMNS} FROM servers WHERE id=?",
         (server_id,),
     )
     if existing is None:
@@ -390,6 +423,7 @@ def connection_test_account(payload: dict[str, Any]) -> dict[str, Any]:
         "region_id": region,
         "instance_id": instance,
         "proxy": _server_proxy(*_proxy_columns(payload, existing), for_client=True),
+        "user_agent": _profile_from_columns(_user_agent_columns(payload, existing)),
     }
 
 
@@ -440,6 +474,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
     if threshold <= 0 or threshold > quota:
         raise ValueError(f"阈值必须大于 0 且不超过配额 {quota:g} GB")
     proxy = _proxy_columns(payload, existing)
+    ua = _user_agent_columns(payload, existing)
 
     if server_id:
         if not ak:
@@ -464,10 +499,12 @@ def upsert_server(payload: dict[str, Any]) -> int:
             else ""
         )
         proxy_update = ", proxy_host=?, proxy_port=?, proxy_username=?, proxy_password=?" if "proxy" in payload else ""
+        ua_update = ", ua_mode=?, ua_kernel=?, ua_arch=?, ua_python=?" if "user_agent" in payload else ""
         db.execute(
             "UPDATE servers SET label=?, access_key_id=?, access_key_secret=?, region_id=?, "
             "site=?, instance_id=?, quota_gb=?, threshold_gb=?, remark=?, stop_mode=?"
             + proxy_update
+            + ua_update
             + reset_billing
             + " WHERE id=?",
             (
@@ -482,6 +519,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
                 remark,
                 stop_mode,
                 *(proxy if proxy_update else ()),
+                *(ua if ua_update else ()),
                 server_id,
             ),
         )
@@ -493,8 +531,8 @@ def upsert_server(payload: dict[str, Any]) -> int:
         raise ValueError("新建服务器必须填写 AccessKey Secret")
     return db.insert(
         "INSERT INTO servers(label, access_key_id, access_key_secret, region_id, site, instance_id, "
-        f"quota_gb, threshold_gb, remark, stop_mode, created_at, {_PROXY_COLUMNS}) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        f"quota_gb, threshold_gb, remark, stop_mode, created_at, {_PROXY_COLUMNS}, {_UA_COLUMNS}) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             label or ak[-6:],
             ak,
@@ -508,6 +546,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
             stop_mode or DEFAULT_STOP_MODE,
             int(time.time()),
             *proxy,
+            *ua,
         ),
     )
 

@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 _DATA = tempfile.TemporaryDirectory(prefix="cdt-proxy-test-")
 os.environ["CDT_DATA_DIR"] = _DATA.name
 
-from app import aliyun, api, db, repo, security, settings, shift  # noqa: E402
+from app import aliyun, api, db, repo, security, settings, shift, user_agent  # noqa: E402
 
 
 SERVER = {
@@ -104,7 +104,12 @@ class SocksHandler(socketserver.BaseRequestHandler):
                 line = http.readline().decode("ascii")
                 params = parse_qs(urlsplit(line.split()[1]).query)
                 action = params["Action"][0]
+                headers = {}
+                while header := http.readline().decode("latin-1").strip():
+                    key, value = header.split(":", 1)
+                    headers[key.lower()] = value.strip()
                 self.server.actions.append((host, action))
+                self.server.user_agents.append((action, headers["user-agent"]))
                 response = self.server.responses[action]
                 body = json.dumps(response).encode("utf-8")
                 tls.sendall(
@@ -119,6 +124,7 @@ def socks_fixture(tls, *, credentials=None, status="Running", instance_id=SERVER
         proxy.tls = tls
         proxy.credentials = credentials
         proxy.actions = []
+        proxy.user_agents = []
         proxy.responses = {
             "DescribeInstances": {"Instances": {"Instance": [{"InstanceId": instance_id, "Status": status}]}},
             "ListCdtInternetTraffic": {"TrafficDetails": []},
@@ -153,13 +159,112 @@ class ProxyStorageTests(unittest.TestCase):
     def test_upgrade_preserves_existing_instance(self):
         with sqlite3.connect(":memory:") as conn:
             conn.row_factory = sqlite3.Row
-            conn.executescript("\n".join(line for line in db.SCHEMA.splitlines() if "proxy_" not in line))
+            conn.executescript("\n".join(
+                line for line in db.SCHEMA.splitlines() if "proxy_" not in line and "ua_" not in line
+            ))
             conn.execute(
                 "INSERT INTO servers(label, access_key_id, access_key_secret, region_id, instance_id) "
                 "VALUES ('legacy', 'id', '', 'cn-hongkong', 'i-legacy')"
             )
             db._migrate(conn)
             self.assertIsNone(repo._server_row(conn.execute("SELECT * FROM servers").fetchone())["proxy"])
+            self.assertIsNone(repo._server_row(conn.execute("SELECT * FROM servers").fetchone())["user_agent"])
+
+    def test_user_agent_is_persisted_per_instance_and_only_rerandomizes_explicitly(self):
+        first = repo.upsert_server(SERVER)
+        original = repo.get_server(first)["user_agent"]
+        self.assertIsNotNone(original)
+        self.assertEqual(user_agent.validate(original), original)
+        edit = {**SERVER, "id": first, "access_key_id": "", "access_key_secret": ""}
+        repo.upsert_server(edit)
+        self.assertEqual(repo.get_server(first)["user_agent"], original)
+        self.assertEqual(repo.connection_test_account(edit)["user_agent"], original)
+
+        # 另一个实例可独立选预设；修改它不能影响第一台。
+        other = next(
+            {"kernel": p["kernel"], "arch": p["arch"], "python": user_agent.PYTHON_VERSIONS[0]}
+            for p in user_agent.KERNEL_PRESETS if p["kernel"] != original["kernel"] or p["arch"] != original["arch"]
+        )
+        second = repo.upsert_server({
+            **SERVER, "instance_id": "i-second", "user_agent": {"mode": "fixed", **other},
+        })
+        self.assertEqual(repo.get_server(second)["user_agent"], other)
+        self.assertEqual(repo.get_server(first)["user_agent"], original)
+
+        draft = user_agent.random_profile()
+        preview = repo.connection_test_account({
+            **SERVER, "instance_id": "i-third", "user_agent": draft,
+        })["user_agent"]
+        self.assertEqual(preview, draft)
+        third = repo.upsert_server({
+            **SERVER, "instance_id": "i-third", "user_agent": preview,
+        })
+        self.assertEqual(repo.get_server(third)["user_agent"], preview)
+
+        plain = aliyun._client(repo.get_server(second, decrypt_secret=True))
+        self.assertEqual(plain.user_agent_header(), f"AlibabaCloud (Linux {other['kernel']};{other['arch']})")
+        self.assertEqual(plain.default_user_agent()["Python"], other["python"])
+        plain.session.close()
+
+        repo.upsert_server({**edit, "user_agent": None})
+        self.assertIsNone(repo.get_server(first)["user_agent"])
+
+    def test_user_agent_reuses_preselected_profile_for_probe_and_save_retries(self):
+        server_id = repo.upsert_server(SERVER)
+        original = repo.get_server(server_id)["user_agent"]
+        draft = user_agent.random_profile(exclude=original)
+        self.assertNotEqual(draft, original)
+        payload = {**SERVER, "id": server_id, "user_agent": draft}
+
+        with patch.object(user_agent, "random_profile", side_effect=AssertionError("预设已选定")):
+            self.assertEqual(repo.connection_test_account(payload)["user_agent"], draft)
+            self.assertEqual(repo.get_server(server_id)["user_agent"], original)
+            self.assertEqual(repo.connection_test_account(payload)["user_agent"], draft)
+            self.assertEqual(repo.upsert_server(payload), server_id)
+            self.assertEqual(api.server_summary(repo.get_server(server_id))["user_agent"], draft)
+            self.assertEqual(repo.upsert_server(payload), server_id)
+            self.assertEqual(repo.get_server(server_id)["user_agent"], draft)
+
+            # 另一窗口只改备注时省略 UA，测试和保存都使用数据库中的最新值。
+            remark_only = {**SERVER, "id": server_id, "remark": "来自旧窗口"}
+            self.assertEqual(repo.connection_test_account(remark_only)["user_agent"], draft)
+            repo.upsert_server(remark_only)
+            updated = repo.get_server(server_id)
+            self.assertEqual(updated["remark"], "来自旧窗口")
+            self.assertEqual(updated["user_agent"], draft)
+
+    def test_user_agent_retired_profile_can_round_trip_without_accepting_new_mixes(self):
+        server_id = repo.upsert_server(SERVER)
+        profile = api.server_summary(repo.get_server(server_id))["user_agent"]
+        current_kernels = tuple(
+            item for item in user_agent.KERNEL_PRESETS
+            if (item["kernel"], item["arch"]) != (profile["kernel"], profile["arch"])
+        )
+        payload = {**SERVER, "id": server_id, "user_agent": profile}
+        other_python = next(version for version in user_agent.PYTHON_VERSIONS if version != profile["python"])
+
+        with patch.object(user_agent, "KERNEL_PRESETS", current_kernels):
+            self.assertEqual(repo.connection_test_account(payload)["user_agent"], profile)
+            self.assertEqual(repo.upsert_server(payload), server_id)
+            with self.assertRaisesRegex(ValueError, "内核与架构"):
+                repo.upsert_server({**payload, "user_agent": {**profile, "python": other_python}})
+            self.assertEqual(repo.get_server(server_id)["user_agent"], profile)
+            replacement = user_agent.random_profile(exclude=profile)
+            self.assertEqual(repo.upsert_server({**payload, "user_agent": replacement}), server_id)
+            self.assertEqual(repo.get_server(server_id)["user_agent"], replacement)
+
+    def test_user_agent_rejects_unlisted_or_mismatched_values_for_save_and_probe(self):
+        for value in (
+            {"mode": "random"},
+            {"mode": "fixed", "kernel": "6.8.0-31-generic", "arch": "armv7", "python": "3.13.18"},
+            {"kernel": "6.12.116+deb13-amd64", "arch": "aarch64", "python": "3.13.18"},
+            {"mode": "fixed", "kernel": "6.8.0-31-generic\r\nInjected: yes", "arch": "x86_64", "python": "3.13.18"},
+            {"mode": "fixed", "kernel": "6.8.0-31-generic", "arch": "x86_64", "python": "3.99.0"},
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                repo.upsert_server({**SERVER, "user_agent": value})
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                repo.connection_test_account({**SERVER, "user_agent": value})
 
     def test_saved_credentials_and_editing(self):
         password = "secret' @:/% 密"
@@ -263,6 +368,42 @@ class ProxyTransportTests(unittest.TestCase):
                 self.assertNotIn("bad password", check["message"])
             self.assertEqual(good.result()["ecs"]["status"], "ok")
 
+    def test_saved_user_agent_reaches_all_sdk_requests(self):
+        selected = {"kernel": "6.12.116+deb13-arm64", "arch": "aarch64", "python": "3.12.16"}
+        with socks_fixture(self.tls) as proxy, patch.dict(os.environ, {"ALIBABA_CLOUD_CA_BUNDLE": str(self.ca)}):
+            server_id = repo.upsert_server({
+                **connection_payload(proxy), "user_agent": selected,
+            })
+            account = repo.get_server(server_id, decrypt_secret=True)
+            self.assertEqual(aliyun.test_connection(account)["ecs"]["status"], "ok")
+            aliyun.start_instance(account)
+            aliyun.stop_instance(account)
+            aliyun.get_instance_bill(account, "2026-11")
+            aliyun.get_account_balance(account, force=True)
+            sdk_versions = aliyun.AcsClient.default_user_agent()
+            expected = (
+                f"AlibabaCloud (Linux {selected['kernel']};{selected['arch']}) "
+                f"Python/{selected['python']} Core/{sdk_versions['Core']} "
+                f"python-requests/{sdk_versions['python-requests']}"
+            )
+            self.assertEqual([action for action, _ in proxy.user_agents], [
+                "DescribeInstances", "ListCdtInternetTraffic", "StartInstances", "StopInstances",
+                "DescribeInstanceBill", "QueryAccountBalance",
+            ])
+            self.assertTrue(all(ua == expected for _, ua in proxy.user_agents))
+
+            other = {"kernel": "6.8.0-31-generic", "arch": "x86_64", "python": "3.11.18"}
+            second = repo.connection_test_account({
+                **connection_payload(proxy), "instance_id": "i-second",
+                "user_agent": {"mode": "fixed", **other},
+            })
+            self.assertNotEqual(aliyun._cache_key(account), aliyun._cache_key(second))
+            # 只核对 client 构造，不给第二台真实发请求（夹具只模拟 i-proxy-test）。
+            client = aliyun._client(second)
+            self.assertEqual(client.user_agent_header(), "AlibabaCloud (Linux 6.8.0-31-generic;x86_64)")
+            self.assertEqual(client.default_user_agent()["Python"], "3.11.18")
+            client.session.close()
+
     def test_probe_checks_tls_and_matches_instance_id(self):
         with socks_fixture(self.tls, instance_id="i-other") as proxy, patch.dict(os.environ):
             os.environ.pop("ALIBABA_CLOUD_CA_BUNDLE", None)
@@ -293,4 +434,9 @@ class ProxyTransportTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    result = unittest.main(verbosity=2, exit=False).result
+    connection = getattr(db._local, "conn", None)
+    if connection is not None:
+        connection.close()
+    _DATA.cleanup()
+    sys.exit(not result.wasSuccessful())

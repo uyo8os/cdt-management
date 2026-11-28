@@ -15,7 +15,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import aliyun, balance, billing, ddns, dns, messages, notify, owners, repo, security, settings
+from . import aliyun, balance, billing, ddns, dns, messages, notify, owners, repo, security, settings, user_agent
 from .shift import (
     PHASE_BREAKER,
     PHASE_ERROR,
@@ -583,6 +583,7 @@ def server_summary(
         "status_checked_at": server.get("status_checked_at") or 0,
         "secret_configured": server.get("secret_configured", False),
         "proxy": proxy,
+        "user_agent": server.get("user_agent"),
         # None 表示闲散机器：没编进任何自动化流程，可以随时手动开关机
         "managed": owner,
         # 本月账单 + 账户余额快照（慢数据，后台定时刷新，读库不出网）
@@ -845,6 +846,20 @@ def register(app: FastAPI) -> None:
         cards = dns.books_for_cards()
         return {"items": [server_summary(s, managed, cards) for s in repo.list_servers()]}
 
+    @app.get("/api/v1/servers/user-agent-presets")
+    def user_agent_presets(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        catalog = user_agent.catalog()
+        if aliyun.sdk_ready():
+            agent = aliyun.AcsClient.default_user_agent()
+            catalog["core_version"] = agent["Core"]
+            catalog["requests_version"] = agent["python-requests"]
+        return catalog
+
+    @app.post("/api/v1/servers/user-agent-random")
+    def random_user_agent(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        return user_agent.random_profile(exclude=payload.get("exclude"))
+
     @app.post("/api/v1/servers")
     def save_server(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
@@ -853,7 +868,8 @@ def register(app: FastAPI) -> None:
     @app.post("/api/v1/servers/test-connection")
     def test_server_connection(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
-        return aliyun.test_connection(repo.connection_test_account(payload))
+        account = repo.connection_test_account(payload)
+        return {**aliyun.test_connection(account), "user_agent": account["user_agent"]}
 
     @app.post("/api/v1/servers/reorder")
     def reorder_servers(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001

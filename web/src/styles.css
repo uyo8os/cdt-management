@@ -573,6 +573,28 @@ label {
   color: var(--red);
 }
 
+.server-user-agent .ua-preview {
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.server-connection {
+  margin: -3px 0 15px;
+}
+
+.server-connection [role="status"] {
+  margin-top: 6px;
+}
+
+.server-connection .connection-error,
+.server-user-agent .connection-error {
+  color: var(--red);
+}
+
 .server-egress-status {
   display: flex;
   align-items: center;

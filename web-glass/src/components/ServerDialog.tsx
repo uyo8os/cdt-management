@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Globe2, KeyRound, LoaderCircle, MapPin, Server, TriangleAlert } from 'lucide-react'
-import { post, SLOW_TIMEOUT_MS } from '../api'
+import { api, post, SLOW_TIMEOUT_MS } from '../api'
 import { DEFAULT_REGION, GROUP_ORDER, poolOf, regionsFor } from '../regions'
-import type { Server as ServerType, SiteType, StopMode } from '../types'
+import type { Server as ServerType, SiteType, StopMode, UserAgentProfile } from '../types'
 import { dateTimeText } from '../time'
 import { Modal, Segmented } from './ui'
 import ConfirmDialog from './ConfirmDialog'
@@ -24,8 +24,30 @@ const EGRESS_OPTIONS: { value: EgressMode; label: string }[] = [
   { value: 'socks5', label: '固定 SOCKS5' },
 ]
 
+type UaMode = 'system' | 'random' | 'fixed'
+const UA_OPTIONS: { value: UaMode; label: string }[] = [
+  { value: 'random', label: '随机组合' },
+  { value: 'fixed', label: '选择预设' },
+  { value: 'system', label: 'SDK 默认' },
+]
+type UaCatalog = {
+  presets: { kernel: string; arch: string; label: string }[]
+  python_versions: string[]
+  core_version?: string
+  requests_version?: string
+}
+
 type ConnectionCheck = { status: 'ok' | 'no_data' | 'error'; message?: string }
-type ConnectionResult = { ecs: ConnectionCheck; cdt: ConnectionCheck }
+type ConnectionResult = {
+  ecs: ConnectionCheck
+  cdt: ConnectionCheck
+  user_agent: UserAgentProfile | null
+}
+
+function sameUaProfile(a: UserAgentProfile | null, b: UserAgentProfile | null) {
+  if (!a || !b) return a === b
+  return a.kernel === b.kernel && a.arch === b.arch && a.python === b.python
+}
 
 function groupedRegions(site: SiteType) {
   const allowed = regionsFor(site)
@@ -84,10 +106,25 @@ export default function ServerDialog({
     username: savedProxy?.username ?? '',
     password: '',
   }))
+  const [savedUaProfile, setSavedUaProfile] = useState<UserAgentProfile | null>(server?.user_agent ?? null)
+  const [uaMode, setUaMode] = useState<UaMode>(editing ? (savedUaProfile ? 'fixed' : 'system') : 'random')
+  const [uaProfile, setUaProfile] = useState(savedUaProfile)
+  const [uaCatalog, setUaCatalog] = useState<UaCatalog | null>(null)
+  const [uaCatalogError, setUaCatalogError] = useState('')
+  const [rerollingUa, setRerollingUa] = useState(false)
   const [testing, setTesting] = useState(false)
   const [connection, setConnection] = useState<ConnectionResult | null>(null)
   const [connectionError, setConnectionError] = useState('')
   const egressDetails = useRef<HTMLDetailsElement>(null)
+  const uaDetails = useRef<HTMLDetailsElement>(null)
+
+  useEffect(() => {
+    let active = true
+    api<UaCatalog>('/api/v1/servers/user-agent-presets')
+      .then((catalog) => { if (active) setUaCatalog(catalog) })
+      .catch((err) => { if (active) setUaCatalogError(err instanceof Error ? err.message : '预设加载失败') })
+    return () => { active = false }
+  }, [])
 
   useEffect(() => {
     setConnection(null)
@@ -141,6 +178,14 @@ export default function ServerDialog({
 
   // 存量数据里地域可能与站点不匹配（比如早期都是中国站），这里补一个选项免得下拉框显示空白
   const regionKnown = regionsFor(form.site).some((region) => region.value === form.region_id)
+  const uaPresets = uaCatalog?.presets ?? []
+  const uaPythonVersions = uaCatalog?.python_versions ?? []
+  const [firstUaPreset] = uaPresets
+  const [firstUaPython] = uaPythonVersions
+  const uaSelection = uaProfile ?? (uaMode === 'fixed' && firstUaPreset && firstUaPython
+    ? { kernel: firstUaPreset.kernel, arch: firstUaPreset.arch, python: firstUaPython }
+    : null)
+  const activeUaPreset = uaPresets.some(({ kernel, arch }) => kernel === uaSelection?.kernel && arch === uaSelection.arch)
 
   // 提示条永远贴在正文底部，这里再把出事的那一格滚进视野并聚焦，
   // 让「点了保存没反应」变成「红框 + 光标停在该填的格子里」
@@ -148,6 +193,7 @@ export default function ServerDialog({
     setError(message)
     setBadField(id)
     if (id.startsWith('proxy-') && egressDetails.current) egressDetails.current.open = true
+    if (id.startsWith('ua-') && uaDetails.current) uaDetails.current.open = true
     window.requestAnimationFrame(() => {
       const el = document.getElementById(id)
       if (!el) return
@@ -179,6 +225,9 @@ export default function ServerDialog({
         return { id: 'proxy-port', message: 'SOCKS5 端口必须是 1 到 65535 的整数' }
       }
     }
+    if (uaMode === 'fixed' && !uaSelection) {
+      return { id: 'ua-preset', message: '请选择 User-Agent 预设' }
+    }
     return null
   }
 
@@ -194,11 +243,61 @@ export default function ServerDialog({
     setError('')
   }
 
-  function serverPayload() {
+  function clearUaFeedback() {
+    setConnection(null)
+    setConnectionError('')
+    setBadField('')
+    setError('')
+  }
+
+  function changeUaMode(mode: UaMode) {
+    if (mode === uaMode) return
+    if (mode === 'random') {
+      void rerollUa()
+      return
+    }
+    setUaMode(mode)
+    clearUaFeedback()
+  }
+
+  function changeUaPreset(key: string) {
+    const preset = uaPresets.find((item) => `${item.kernel}|${item.arch}` === key)
+    const currentPython = uaSelection?.python
+    const python = currentPython && uaPythonVersions.includes(currentPython) ? currentPython : firstUaPython
+    if (!preset || !python) return
+    setUaProfile({ kernel: preset.kernel, arch: preset.arch, python })
+    clearUaFeedback()
+  }
+
+  async function selectRandomUa(exclude: UserAgentProfile | null) {
+    const profile = await post<UserAgentProfile>('/api/v1/servers/user-agent-random', { exclude })
+    setUaProfile(profile)
+    return profile
+  }
+
+  async function rerollUa() {
+    clearUaFeedback()
+    setRerollingUa(true)
+    try {
+      await selectRandomUa(uaSelection)
+      setUaMode('random')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '生成 User-Agent 组合失败')
+    } finally {
+      setRerollingUa(false)
+    }
+  }
+
+  async function serverPayload() {
+    let userAgent = uaMode === 'system' ? null : uaSelection
+    // 在阿里云请求或写库之前保留具体组合，响应丢失后重试仍使用同一套。
+    if (uaMode === 'random' && !userAgent) userAgent = await selectRandomUa(null)
     return {
       ...form,
       access_key_id: form.access_key_id.trim(),
       proxy: egressMode === 'socks5' ? { ...proxy, host: proxy.host.trim(), port: Number(proxy.port) } : null,
+      // 普通编辑不提交打开时的旧快照，避免覆盖其它窗口刚保存的 UA。
+      ...(editing && sameUaProfile(userAgent, savedUaProfile) ? {} : { user_agent: userAgent }),
     }
   }
 
@@ -214,7 +313,14 @@ export default function ServerDialog({
     }
     setTesting(true)
     try {
-      setConnection(await post<ConnectionResult>('/api/v1/servers/test-connection', serverPayload(), SLOW_TIMEOUT_MS))
+      const payload = await serverPayload()
+      const result = await post<ConnectionResult>('/api/v1/servers/test-connection', payload, SLOW_TIMEOUT_MS)
+      if (payload.user_agent === undefined && result.user_agent !== undefined) {
+        setSavedUaProfile(result.user_agent)
+        setUaProfile(result.user_agent)
+        setUaMode(result.user_agent ? 'fixed' : 'system')
+      }
+      setConnection(result)
     } catch (err) {
       setConnectionError(err instanceof Error ? err.message : '连接测试失败')
     } finally {
@@ -258,7 +364,7 @@ export default function ServerDialog({
   async function submit() {
     setBusy(true)
     try {
-      await post('/api/v1/servers', serverPayload())
+      await post('/api/v1/servers', await serverPayload())
       onSaved(editing ? '实例已更新' : '实例已添加')
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败')
@@ -279,13 +385,13 @@ export default function ServerDialog({
           <button className="btn" onClick={onClose}>
             取消
           </button>
-          <button className="btn primary" onClick={save} disabled={busy || testing}>
+          <button className="btn primary" onClick={save} disabled={busy || testing || rerollingUa}>
             保存
           </button>
         </>
       }
     >
-      <fieldset className="server-dialog-fields" disabled={testing || busy}>
+      <fieldset className="server-dialog-fields" disabled={testing || busy || rerollingUa}>
         <div className="field">
           <label>
             <Globe2 size={12} /> 站点类型<span className="req" aria-hidden="true">*</span>
@@ -448,17 +554,107 @@ export default function ServerDialog({
               )}
             </>
           )}
-          <div className="server-egress-actions">
-            <button type="button" className="btn sm" onClick={testConnection}>
-              {testing && <LoaderCircle size={12} className="spin" />}
-              {testing ? '正在测试…' : '测试连接'}
-            </button>
-            {egressMode === 'socks5' && (proxy.username || proxy.password) && (
+          {egressMode === 'socks5' && (proxy.username || proxy.password) && (
+            <div className="server-egress-actions">
               <button type="button" className="btn ghost sm" onClick={() => updateProxy({ username: '', password: '' })}>
                 清除代理认证
               </button>
-            )}
+            </div>
+          )}
+          {savedProxy && (
+            <div className={`hint${savedProxy.read_error ? ' connection-error' : ''}`}>
+              {savedProxy.read_error && <div>{savedProxy.read_error}</div>}
+              {server?.status_checked_at ? `最近一次 ECS 状态查询 ${dateTimeText(server.status_checked_at)}` : '等待首次巡检'}
+            </div>
+          )}
+        </details>
+
+        <details className="server-egress server-user-agent" open={Boolean(server?.user_agent)} ref={uaDetails}>
+          <summary>
+            客户端标识（User-Agent）
+            <span>{uaMode === 'system' ? 'SDK 默认' : uaMode === 'random' ? '随机组合' : '固定预设'}</span>
+          </summary>
+          <div className="field">
+            <Segmented value={uaMode} options={UA_OPTIONS} onChange={changeUaMode} />
+            <div className="hint">用于这台实例的阿里云 API 请求，保存后固定。</div>
           </div>
+          {uaMode === 'random' && !uaSelection && (
+            <div className="hint">首次测试连接或保存时生成一套组合。</div>
+          )}
+          {uaMode === 'fixed' && (
+            <>
+              <div className="grid-2">
+                <div className="field">
+                  <label htmlFor="ua-preset">内核版本与架构</label>
+                  <select
+                    id="ua-preset"
+                    className="select"
+                    value={uaSelection ? `${uaSelection.kernel}|${uaSelection.arch}` : ''}
+                    disabled={!uaPresets.length || !uaPythonVersions.length}
+                    aria-invalid={badField === 'ua-preset'}
+                    onChange={(event) => changeUaPreset(event.target.value)}
+                  >
+                    {!uaSelection && <option value="">请选择预设</option>}
+                    {uaSelection && !activeUaPreset && (
+                      <option value={`${uaSelection.kernel}|${uaSelection.arch}`} disabled>
+                        当前 · {uaSelection.kernel} · {uaSelection.arch}
+                      </option>
+                    )}
+                    {uaPresets.map((item) => (
+                      <option key={`${item.kernel}|${item.arch}`} value={`${item.kernel}|${item.arch}`}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="ua-python">Python 版本</label>
+                  <select
+                    id="ua-python"
+                    className="select"
+                    value={uaSelection?.python ?? ''}
+                    disabled={!activeUaPreset || !uaPythonVersions.length}
+                    onChange={(event) => {
+                      if (!uaSelection) return
+                      setUaProfile({ ...uaSelection, python: event.target.value })
+                      clearUaFeedback()
+                    }}
+                  >
+                    {uaSelection && (!activeUaPreset || !uaPythonVersions.includes(uaSelection.python)) && (
+                      <option value={uaSelection.python} disabled>{uaSelection.python}（当前版本）</option>
+                    )}
+                    {activeUaPreset && uaPythonVersions.map((version) => (
+                      <option key={version} value={version}>{version}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              {uaCatalog && uaSelection && !activeUaPreset && (
+                <div className="hint">此内核预设已下架。选择可用预设后即可调整 Python。</div>
+              )}
+            </>
+          )}
+          {uaSelection && uaMode !== 'system' && (
+            <button type="button" className="btn ghost sm" onClick={rerollUa}>
+              {rerollingUa ? '正在生成…' : '重新随机'}
+            </button>
+          )}
+          {uaSelection && uaMode !== 'system' && (
+            <div className="hint ua-preview">
+              AlibabaCloud (Linux {uaSelection.kernel};{uaSelection.arch}) Python/{uaSelection.python}
+              {' '}Core/{uaCatalog?.core_version || '当前版本'}
+              {' '}python-requests/{uaCatalog?.requests_version || '当前版本'}
+            </div>
+          )}
+          {uaCatalogError && <div className="hint connection-error">{uaCatalogError}</div>}
+          <div className="hint">AlibabaCloud、Core 和 python-requests 由 SDK 保持原值。</div>
+        </details>
+
+        <div className="server-connection">
+          <button type="button" className="btn sm" onClick={testConnection}>
+            {testing && <LoaderCircle size={12} className="spin" />}
+            {testing ? '正在测试…' : '测试连接'}
+          </button>
           <div role="status">
             {connectionError && <div className="hint connection-error">{connectionError}</div>}
             {connection && (['ecs', 'cdt'] as const).map((name) => {
@@ -472,13 +668,7 @@ export default function ServerDialog({
               )
             })}
           </div>
-          {savedProxy && (
-            <div className={`hint${savedProxy.read_error ? ' connection-error' : ''}`}>
-              {savedProxy.read_error && <div>{savedProxy.read_error}</div>}
-              {server?.status_checked_at ? `最近一次 ECS 状态查询 ${dateTimeText(server.status_checked_at)}` : '等待首次巡检'}
-            </div>
-          )}
-        </details>
+        </div>
 
         <div className="grid-2">
           <div className="field">

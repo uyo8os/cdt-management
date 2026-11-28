@@ -252,6 +252,8 @@ def _cache_key(account: dict) -> str:
     raw = f"{account.get('access_key_id') or ''}:{account.get('site') or 'china'}"
     if account.get("proxy"):
         raw += json.dumps([account["proxy"], account.get("access_key_secret")], sort_keys=True)
+    if account.get("user_agent"):
+        raw += json.dumps(account["user_agent"], sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
@@ -392,6 +394,22 @@ def get_instance_bill(account: dict, cycle: str) -> dict[str, Any]:
 
 
 if _SDK_READY:
+    class _ProfiledClient(AcsClient):
+        def __init__(self, *args, user_agent_profile=None, **kwargs):
+            self._ua_profile = user_agent_profile
+            super().__init__(*args, **kwargs)
+
+        def user_agent_header(self):
+            if self._ua_profile is None:
+                return super().user_agent_header()
+            return f"AlibabaCloud (Linux {self._ua_profile['kernel']};{self._ua_profile['arch']})"
+
+        def default_user_agent(self):
+            agent = super().default_user_agent()
+            if self._ua_profile is not None:
+                agent["Python"] = self._ua_profile["python"]
+            return agent
+
     class _Socks5Session(SDKSession):
         def send(self, request, **kwargs):
             # 避免 SDK 内部请求绕过代理，或在升级 SDK 后意外使用明文 HTTP。
@@ -415,7 +433,7 @@ if _SDK_READY:
                     kind="transient",
                 ) from None
 
-    class _Socks5Client(AcsClient):
+    class _Socks5Client(_ProfiledClient):
         def do_action_with_exception(self, request):
             request.set_protocol_type(protocol_type.HTTPS)
             return super().do_action_with_exception(request)
@@ -425,12 +443,12 @@ def _client(account: dict, region: str | None = None, *, probe: bool = False) ->
     if not _SDK_READY:
         raise AliyunError("阿里云 SDK 未安装，无法调用真实接口")
     args = (account["access_key_id"], account["access_key_secret"], region or account["region_id"])
-    options = {"timeout": int(settings.HTTP_TIMEOUT)}
+    options = {"timeout": int(settings.HTTP_TIMEOUT), "user_agent_profile": account.get("user_agent")}
     if probe:
         options.update(timeout=5, connect_timeout=5, auto_retry=False)
     proxy = account.get("proxy")
     if proxy is None:
-        return AcsClient(*args, **options)
+        return _ProfiledClient(*args, **options)
 
     username = proxy["username"]
     try:
