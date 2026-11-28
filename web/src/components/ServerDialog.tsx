@@ -1,8 +1,9 @@
-import { useState } from 'react'
-import { Globe2, KeyRound, MapPin, Server, TriangleAlert } from 'lucide-react'
-import { post } from '../api'
+import { useEffect, useRef, useState } from 'react'
+import { Globe2, KeyRound, LoaderCircle, MapPin, Server, TriangleAlert } from 'lucide-react'
+import { post, SLOW_TIMEOUT_MS } from '../api'
 import { DEFAULT_REGION, GROUP_ORDER, poolOf, regionsFor } from '../regions'
 import type { Server as ServerType, SiteType, StopMode } from '../types'
+import { dateTimeText } from '../time'
 import { Modal, Segmented } from './ui'
 import ConfirmDialog from './ConfirmDialog'
 
@@ -15,6 +16,16 @@ const STOP_MODE_OPTIONS: { value: StopMode; label: string }[] = [
   { value: 'StopCharging', label: '节省停机' },
   { value: 'Stop', label: '普通停机' },
 ]
+
+type EgressMode = 'default' | 'socks5'
+
+const EGRESS_OPTIONS: { value: EgressMode; label: string }[] = [
+  { value: 'default', label: '系统默认' },
+  { value: 'socks5', label: '固定 SOCKS5' },
+]
+
+type ConnectionCheck = { status: 'ok' | 'no_data' | 'error'; message?: string }
+type ConnectionResult = { ecs: ConnectionCheck; cdt: ConnectionCheck }
 
 function groupedRegions(site: SiteType) {
   const allowed = regionsFor(site)
@@ -65,6 +76,23 @@ export default function ServerDialog({
   const [badField, setBadField] = useState('')
   const [busy, setBusy] = useState(false)
   const [confirmStop, setConfirmStop] = useState(false)
+  const savedProxy = server?.proxy
+  const [egressMode, setEgressMode] = useState<EgressMode>(savedProxy ? 'socks5' : 'default')
+  const [proxy, setProxy] = useState(() => ({
+    host: savedProxy?.host ?? '',
+    port: savedProxy ? String(savedProxy.port) : '',
+    username: savedProxy?.username ?? '',
+    password: '',
+  }))
+  const [testing, setTesting] = useState(false)
+  const [connection, setConnection] = useState<ConnectionResult | null>(null)
+  const [connectionError, setConnectionError] = useState('')
+  const egressDetails = useRef<HTMLDetailsElement>(null)
+
+  useEffect(() => {
+    setConnection(null)
+    setConnectionError('')
+  }, [form.access_key_id, form.access_key_secret, form.region_id, form.instance_id, egressMode, proxy])
 
   function update<K extends keyof typeof form>(key: K, value: (typeof form)[K]) {
     setForm((current) => ({ ...current, [key]: value }))
@@ -119,6 +147,7 @@ export default function ServerDialog({
   function fail(id: string, message: string) {
     setError(message)
     setBadField(id)
+    if (id.startsWith('proxy-') && egressDetails.current) egressDetails.current.open = true
     window.requestAnimationFrame(() => {
       const el = document.getElementById(id)
       if (!el) return
@@ -130,8 +159,7 @@ export default function ServerDialog({
   // 必填校验按表单自上而下的顺序走，报出来的第一条就是最靠上那处没填的。
   // 编辑态的 AccessKey / Secret 留空表示沿用已存的密钥（后端也是这么处理的），
   // 只有新建时必须填 —— 星号两处都打，弹不弹提示按这个区分。
-  function firstMissing(): { id: string; message: string } | null {
-    if (!form.label.trim()) return { id: 'label', message: '请填写别名' }
+  function missingConnectionField(requireInstance: boolean): { id: string; message: string } | null {
     if (!editing && !form.access_key_id.trim()) {
       return { id: 'ak', message: '请填写 AccessKey ID' }
     }
@@ -141,16 +169,63 @@ export default function ServerDialog({
     // 存量数据可能本来就没有实例 ID（列表里显示「未填实例 ID」）：
     // 编辑这种老记录时不拦，否则连配额都改不了；但把已填的 ID 删空要拦住。
     const legacyWithoutId = editing && !(server?.instance_id ?? '').trim()
-    if (!form.instance_id.trim() && !legacyWithoutId) {
+    if (!form.instance_id.trim() && (requireInstance || !legacyWithoutId)) {
       return { id: 'instance', message: '请填写实例 ID' }
     }
+    if (egressMode === 'socks5') {
+      if (!proxy.host.trim()) return { id: 'proxy-host', message: '请填写 SOCKS5 主机' }
+      const port = Number(proxy.port)
+      if (!/^\d+$/.test(proxy.port.trim()) || port < 1 || port > 65535) {
+        return { id: 'proxy-port', message: 'SOCKS5 端口必须是 1 到 65535 的整数' }
+      }
+    }
     return null
+  }
+
+  function updateProxy(value: Partial<typeof proxy>) {
+    setProxy((current) => ({ ...current, ...value }))
+    setBadField('')
+    setError('')
+  }
+
+  function changeEgress(mode: EgressMode) {
+    setEgressMode(mode)
+    setBadField('')
+    setError('')
+  }
+
+  function serverPayload() {
+    return {
+      ...form,
+      access_key_id: form.access_key_id.trim(),
+      proxy: egressMode === 'socks5' ? { ...proxy, host: proxy.host.trim(), port: Number(proxy.port) } : null,
+    }
+  }
+
+  async function testConnection() {
+    setError('')
+    setBadField('')
+    setConnection(null)
+    setConnectionError('')
+    const missing = missingConnectionField(true)
+    if (missing) {
+      fail(missing.id, missing.message)
+      return
+    }
+    setTesting(true)
+    try {
+      setConnection(await post<ConnectionResult>('/api/v1/servers/test-connection', serverPayload(), SLOW_TIMEOUT_MS))
+    } catch (err) {
+      setConnectionError(err instanceof Error ? err.message : '连接测试失败')
+    } finally {
+      setTesting(false)
+    }
   }
 
   async function save() {
     setError('')
     setBadField('')
-    const missing = firstMissing()
+    const missing = form.label.trim() ? missingConnectionField(false) : { id: 'label', message: '请填写别名' }
     if (missing) {
       fail(missing.id, missing.message)
       return
@@ -183,7 +258,7 @@ export default function ServerDialog({
   async function submit() {
     setBusy(true)
     try {
-      await post('/api/v1/servers', { ...form, access_key_id: form.access_key_id.trim() })
+      await post('/api/v1/servers', serverPayload())
       onSaved(editing ? '实例已更新' : '实例已添加')
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败')
@@ -199,166 +274,266 @@ export default function ServerDialog({
       onClose={onClose}
       footer={
         <>
-          <span className="foot-note">Secret 用本机主密钥加密后存入 SQLite</span>
+          <span className="foot-note">AccessKey Secret 和代理密码加密后存入 SQLite</span>
           <span className="spacer" />
           <button className="btn" onClick={onClose}>
             取消
           </button>
-          <button className="btn primary" onClick={save} disabled={busy}>
+          <button className="btn primary" onClick={save} disabled={busy || testing}>
             保存
           </button>
         </>
       }
     >
-      <div className="field">
-        <label>
-          <Globe2 size={12} /> 站点类型<span className="req" aria-hidden="true">*</span>
-        </label>
-        <Segmented value={form.site} options={SITE_OPTIONS} onChange={changeSite} />
-        <div className="hint">
-          中国站对应 aliyun.com 账号，国际站对应 alibabacloud.com 账号。ECS 与 CDT
-          接口两边相同，仅费用类接口地址不同；国际站不提供中国大陆地域。
-        </div>
-      </div>
-
-      <div className="grid-2">
+      <fieldset className="server-dialog-fields" disabled={testing || busy}>
         <div className="field">
-          <label htmlFor="label">
-            别名<span className="req" aria-hidden="true">*</span>
+          <label>
+            <Globe2 size={12} /> 站点类型<span className="req" aria-hidden="true">*</span>
+          </label>
+          <Segmented value={form.site} options={SITE_OPTIONS} onChange={changeSite} />
+          <div className="hint">
+            中国站对应 aliyun.com 账号，国际站对应 alibabacloud.com 账号。ECS 与 CDT
+            接口两边相同，仅费用类接口地址不同；国际站不提供中国大陆地域。
+          </div>
+        </div>
+
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor="label">
+              别名<span className="req" aria-hidden="true">*</span>
+            </label>
+            <input
+              id="label"
+              aria-invalid={badField === 'label'}
+              className="input"
+              value={form.label}
+              onChange={(event) => update('label', event.target.value)}
+              placeholder="例如 香港-1号"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="region">
+              <MapPin size={12} /> 地域<span className="req" aria-hidden="true">*</span>
+            </label>
+            <select
+              id="region"
+              className="select"
+              value={form.region_id}
+              onChange={(event) =>
+                setForm((current) => withPoolQuota(current, event.target.value))
+              }
+            >
+              {groupedRegions(form.site).map((entry) => (
+                <optgroup key={entry.group} label={entry.group}>
+                  {entry.items.map((region) => (
+                    <option key={region.value} value={region.value}>
+                      {region.label}（{region.value}）
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+              {!regionKnown && <option value={form.region_id}>{form.region_id}（不在当前站点列表）</option>}
+            </select>
+          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="ak">
+            <KeyRound size={12} /> AccessKey ID<span className="req" aria-hidden="true">*</span>
           </label>
           <input
-            id="label"
-            aria-invalid={badField === 'label'}
-            className="input"
-            value={form.label}
-            onChange={(event) => update('label', event.target.value)}
-            placeholder="例如 香港-1号"
+            id="ak"
+            aria-invalid={badField === 'ak'}
+            className="input mono"
+            value={form.access_key_id}
+            onChange={(event) => update('access_key_id', event.target.value)}
+            placeholder={editing ? server?.access_key_masked || '留空不修改' : 'LTAI5t…'}
+            autoComplete="off"
           />
         </div>
+
         <div className="field">
-          <label htmlFor="region">
-            <MapPin size={12} /> 地域<span className="req" aria-hidden="true">*</span>
-          </label>
-          <select
-            id="region"
-            className="select"
-            value={form.region_id}
-            onChange={(event) =>
-              setForm((current) => withPoolQuota(current, event.target.value))
-            }
-          >
-            {groupedRegions(form.site).map((entry) => (
-              <optgroup key={entry.group} label={entry.group}>
-                {entry.items.map((region) => (
-                  <option key={region.value} value={region.value}>
-                    {region.label}（{region.value}）
-                  </option>
-                ))}
-              </optgroup>
-            ))}
-            {!regionKnown && <option value={form.region_id}>{form.region_id}（不在当前站点列表）</option>}
-          </select>
-        </div>
-      </div>
-
-      <div className="field">
-        <label htmlFor="ak">
-          <KeyRound size={12} /> AccessKey ID<span className="req" aria-hidden="true">*</span>
-        </label>
-        <input
-          id="ak"
-          aria-invalid={badField === 'ak'}
-          className="input mono"
-          value={form.access_key_id}
-          onChange={(event) => update('access_key_id', event.target.value)}
-          placeholder={editing ? server?.access_key_masked || '留空不修改' : 'LTAI5t…'}
-          autoComplete="off"
-        />
-      </div>
-
-      <div className="field">
-        <label htmlFor="sk">
-          <KeyRound size={12} /> AccessKey Secret<span className="req" aria-hidden="true">*</span>
-        </label>
-        <input
-          id="sk"
-          aria-invalid={badField === 'sk'}
-          className="input mono"
-          type="password"
-          value={form.access_key_secret}
-          onChange={(event) => update('access_key_secret', event.target.value)}
-          placeholder={editing ? '留空不修改' : '填写 AccessKey Secret'}
-          autoComplete="new-password"
-        />
-      </div>
-
-      <div className="field">
-        <label htmlFor="instance">
-          实例 ID<span className="req" aria-hidden="true">*</span>
-        </label>
-        <input
-          id="instance"
-          aria-invalid={badField === 'instance'}
-          className="input mono"
-          value={form.instance_id}
-          onChange={(event) => update('instance_id', event.target.value)}
-          placeholder="i-j6cxxxxxxxxxxxxxxxx"
-        />
-      </div>
-
-      <div className="grid-2">
-        <div className="field">
-          <label htmlFor="quota">
-            总配额（GB）<span className="req" aria-hidden="true">*</span>
+          <label htmlFor="sk">
+            <KeyRound size={12} /> AccessKey Secret<span className="req" aria-hidden="true">*</span>
           </label>
           <input
-            id="quota"
-            aria-invalid={badField === 'quota'}
-            className="input"
-            type="number"
-            min={1}
-            value={form.quota_gb}
-            onChange={(event) => changeQuota(Number(event.target.value))}
+            id="sk"
+            aria-invalid={badField === 'sk'}
+            className="input mono"
+            type="password"
+            value={form.access_key_secret}
+            onChange={(event) => update('access_key_secret', event.target.value)}
+            placeholder={editing ? '留空不修改' : '填写 AccessKey Secret'}
+            autoComplete="new-password"
           />
         </div>
+
         <div className="field">
-          <label htmlFor="threshold">
-            限流阈值（GB）<span className="req" aria-hidden="true">*</span>
+          <label htmlFor="instance">
+            实例 ID<span className="req" aria-hidden="true">*</span>
           </label>
           <input
-            id="threshold"
-            aria-invalid={badField === 'threshold'}
-            className="input"
-            type="number"
-            min={1}
-            max={form.quota_gb}
-            value={form.threshold_gb}
-            onChange={(event) => update('threshold_gb', Number(event.target.value))}
+            id="instance"
+            aria-invalid={badField === 'instance'}
+            className="input mono"
+            value={form.instance_id}
+            onChange={(event) => update('instance_id', event.target.value)}
+            placeholder="i-j6cxxxxxxxxxxxxxxxx"
           />
         </div>
-      </div>
 
-      <div className="field">
-        <label>
-          停机模式<span className="req" aria-hidden="true">*</span>
-        </label>
-        <Segmented value={form.stop_mode} options={STOP_MODE_OPTIONS} onChange={(value) => update('stop_mode', value)} />
-        <div className="hint">
-          保活、换班休班、超限与手动关机的所有停机动作都按这里执行。普通停机仍按规格收费；
-          本地盘 / 包年包月 / GPU 等规格不支持节省停机，会自动退化为普通停机。
+        <details className="server-egress" open={Boolean(savedProxy)} ref={egressDetails}>
+          <summary>
+            API 网络出口 <span>{egressMode === 'socks5' ? '固定 SOCKS5' : '系统默认'}</span>
+          </summary>
+          <div className="field">
+            <Segmented value={egressMode} options={EGRESS_OPTIONS} onChange={changeEgress} />
+            <div className="hint">用于本面板访问这台实例的 ECS、CDT 和费用接口。</div>
+          </div>
+          {egressMode === 'socks5' && (
+            <>
+              <div className="grid-2">
+                <div className="field">
+                  <label htmlFor="proxy-host">SOCKS5 主机<span className="req" aria-hidden="true">*</span></label>
+                  <input
+                    id="proxy-host"
+                    className="input mono"
+                    placeholder="域名或 IP 地址"
+                    autoComplete="off"
+                    aria-invalid={badField === 'proxy-host'}
+                    value={proxy.host}
+                    onChange={(event) => updateProxy({ host: event.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="proxy-port">端口<span className="req" aria-hidden="true">*</span></label>
+                  <input
+                    id="proxy-port"
+                    className="input mono"
+                    placeholder="1080"
+                    inputMode="numeric"
+                    aria-invalid={badField === 'proxy-port'}
+                    value={proxy.port}
+                    onChange={(event) => updateProxy({ port: event.target.value })}
+                  />
+                </div>
+              </div>
+              <div className="grid-2">
+                <div className="field">
+                  <label htmlFor="proxy-user">用户名</label>
+                  <input
+                    id="proxy-user"
+                    className="input"
+                    placeholder="按代理要求填写"
+                    autoComplete="off"
+                    value={proxy.username}
+                    onChange={(event) => updateProxy({ username: event.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="proxy-password">密码</label>
+                  <input
+                    id="proxy-password"
+                    className="input"
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder={savedProxy?.password_configured ? '已保存' : '按代理要求填写'}
+                    value={proxy.password}
+                    onChange={(event) => updateProxy({ password: event.target.value })}
+                  />
+                </div>
+              </div>
+              {savedProxy?.password_configured && proxy.username && (
+                <div className="hint">地址、端口和用户名都沿用时，密码可留空。</div>
+              )}
+            </>
+          )}
+          <div className="server-egress-actions">
+            <button type="button" className="btn sm" onClick={testConnection}>
+              {testing && <LoaderCircle size={12} className="spin" />}
+              {testing ? '正在测试…' : '测试连接'}
+            </button>
+            {egressMode === 'socks5' && (proxy.username || proxy.password) && (
+              <button type="button" className="btn ghost sm" onClick={() => updateProxy({ username: '', password: '' })}>
+                清除代理认证
+              </button>
+            )}
+          </div>
+          <div role="status">
+            {connectionError && <div className="hint connection-error">{connectionError}</div>}
+            {connection && (['ecs', 'cdt'] as const).map((name) => {
+              const check = connection[name]
+              const message = check.status === 'ok' ? '连接成功' : check.status === 'no_data'
+                ? '连接成功，暂无可用读数' : check.message || '连接失败'
+              return (
+                <div key={name} className={`hint${check.status === 'error' ? ' connection-error' : ''}`}>
+                  <strong>{name.toUpperCase()}</strong> {message}
+                </div>
+              )
+            })}
+          </div>
+          {savedProxy && (
+            <div className={`hint${savedProxy.read_error ? ' connection-error' : ''}`}>
+              {savedProxy.read_error && <div>{savedProxy.read_error}</div>}
+              {server?.status_checked_at ? `最近一次 ECS 状态查询 ${dateTimeText(server.status_checked_at)}` : '等待首次巡检'}
+            </div>
+          )}
+        </details>
+
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor="quota">
+              总配额（GB）<span className="req" aria-hidden="true">*</span>
+            </label>
+            <input
+              id="quota"
+              aria-invalid={badField === 'quota'}
+              className="input"
+              type="number"
+              min={1}
+              value={form.quota_gb}
+              onChange={(event) => changeQuota(Number(event.target.value))}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="threshold">
+              限流阈值（GB）<span className="req" aria-hidden="true">*</span>
+            </label>
+            <input
+              id="threshold"
+              aria-invalid={badField === 'threshold'}
+              className="input"
+              type="number"
+              min={1}
+              max={form.quota_gb}
+              value={form.threshold_gb}
+              onChange={(event) => update('threshold_gb', Number(event.target.value))}
+            />
+          </div>
         </div>
-      </div>
 
-      <div className="field">
-        <label htmlFor="remark">备注</label>
-        <input
-          id="remark"
-          className="input"
-          value={form.remark}
-          onChange={(event) => update('remark', event.target.value)}
-          placeholder="可选"
-        />
-      </div>
+        <div className="field">
+          <label>
+            停机模式<span className="req" aria-hidden="true">*</span>
+          </label>
+          <Segmented value={form.stop_mode} options={STOP_MODE_OPTIONS} onChange={(value) => update('stop_mode', value)} />
+          <div className="hint">
+            保活、换班休班、超限与手动关机的所有停机动作都按这里执行。普通停机仍按规格收费；
+            本地盘 / 包年包月 / GPU 等规格不支持节省停机，会自动退化为普通停机。
+          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="remark">备注</label>
+          <input
+            id="remark"
+            className="input"
+            value={form.remark}
+            onChange={(event) => update('remark', event.target.value)}
+            placeholder="可选"
+          />
+        </div>
+      </fieldset>
 
       {error && (
         <div className="auth-error">

@@ -526,6 +526,73 @@ label {
   color: var(--muted-soft);
 }
 
+.server-dialog-fields {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.server-egress {
+  margin-bottom: 15px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.server-egress > summary {
+  cursor: pointer;
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.server-egress > summary span {
+  margin-left: 6px;
+  color: var(--muted-soft);
+  font-weight: 400;
+}
+
+.server-egress[open] > summary {
+  margin-bottom: 12px;
+}
+
+.server-egress[open] > summary span {
+  display: none;
+}
+
+.server-egress-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.server-egress .connection-error {
+  color: var(--red);
+}
+
+.server-egress-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted-soft);
+  font-size: 12px;
+}
+
+.server-egress-status > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-egress-warning {
+  flex-shrink: 0;
+  color: var(--red);
+}
+
 /* -------------------------------------------------------------- 设置抽屉 */
 
 /* 区块标题里的 lucide 图标垂直对齐 */

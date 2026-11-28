@@ -30,6 +30,10 @@ CREATE TABLE IF NOT EXISTS servers (
     -- 具体解析在 aliyun.py 的 _endpoints()。先存着，将来接账单接口不用再迁库。
     site                TEXT    NOT NULL DEFAULT 'china',
     instance_id         TEXT    NOT NULL,
+    proxy_host          TEXT    NOT NULL DEFAULT '',
+    proxy_port          INTEGER NOT NULL DEFAULT 0,
+    proxy_username      TEXT    NOT NULL DEFAULT '',
+    proxy_password      TEXT    NOT NULL DEFAULT '',
     quota_gb            REAL    NOT NULL DEFAULT 200,
     threshold_gb        REAL    NOT NULL DEFAULT 188,
     remark              TEXT    NOT NULL DEFAULT '',
@@ -363,6 +367,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     additions = {
         "servers": {
             "site": "TEXT NOT NULL DEFAULT 'china'",
+            "proxy_host": "TEXT NOT NULL DEFAULT ''",
+            "proxy_port": "INTEGER NOT NULL DEFAULT 0",
+            "proxy_username": "TEXT NOT NULL DEFAULT ''",
+            "proxy_password": "TEXT NOT NULL DEFAULT ''",
             "monthly_cost": "REAL",
             "balance_amount": "REAL",
             "billing_currency": "TEXT NOT NULL DEFAULT ''",

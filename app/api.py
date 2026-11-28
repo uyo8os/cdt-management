@@ -552,6 +552,17 @@ def server_summary(
     quota_raw = server.get("quota_gb")
     quota = _finite_gb(quota_raw) or 1
     owner = (managed or {}).get(int(server.get("id") or 0))
+    route = server.get("proxy")
+    proxy = None
+    if route:
+        read_error = repo.pending_event(int(server["id"]), "read_error") or {}
+        proxy = {
+            "host": route["host"],
+            "port": route["port"],
+            "username": route["username"],
+            "password_configured": route["password_configured"],
+            "read_error": read_error.get("detail") or "",
+        }
     return {
         "id": server.get("id"),
         "label": server.get("label") or "",
@@ -571,6 +582,7 @@ def server_summary(
         "traffic_checked_at": server.get("traffic_checked_at") or 0,
         "status_checked_at": server.get("status_checked_at") or 0,
         "secret_configured": server.get("secret_configured", False),
+        "proxy": proxy,
         # None 表示闲散机器：没编进任何自动化流程，可以随时手动开关机
         "managed": owner,
         # 本月账单 + 账户余额快照（慢数据，后台定时刷新，读库不出网）
@@ -661,6 +673,10 @@ def register(app: FastAPI) -> None:
     def _http_error(_request: Request, exc: HTTPException):  # noqa: ANN202
         code = "unauthorized" if exc.status_code == 401 else "request_failed"
         return _error(exc.status_code, code, str(exc.detail))
+
+    @app.exception_handler(aliyun.AliyunError)
+    def _aliyun_error(_request: Request, exc: aliyun.AliyunError):  # noqa: ANN202
+        return _error(502, "aliyun_request_failed", aliyun.brief_error(exc))
 
     @app.exception_handler(Exception)
     def _unhandled(_request: Request, exc: Exception):  # noqa: ANN202
@@ -833,6 +849,11 @@ def register(app: FastAPI) -> None:
     def save_server(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
         return {"id": repo.upsert_server(payload)}
+
+    @app.post("/api/v1/servers/test-connection")
+    def test_server_connection(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        return aliyun.test_connection(repo.connection_test_account(payload))
 
     @app.post("/api/v1/servers/reorder")
     def reorder_servers(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001

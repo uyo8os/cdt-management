@@ -400,6 +400,8 @@ export default function ServersView({
                   <div style={{ fontSize: 12, color: 'var(--muted-soft)' }}>{server.remark}</div>
                 )}
 
+                <ServerEgress server={server} />
+
                 {dnsRecords(server.dns_record).length > 0 && (
                   <div className="card-dns-row">
                     {dnsRecords(server.dns_record).map((record) => (
@@ -519,6 +521,7 @@ function ServerTable({
                   <code className="server-table-sub" title={server.instance_id}>
                     {server.instance_id || '未填实例 ID'}
                   </code>
+                  <ServerEgress server={server} />
                 </td>
                 <td data-label="站点 / 地域">
                   <div className="server-table-region">
@@ -633,6 +636,21 @@ function ServerTable({
 /** 余额直接显示 BSS 返回的 AvailableAmount（国际站后付费恒 0，代理商预付费有真实余额）。 */
 function balanceText(billing: Billing): string {
   return money(billing.balance, billing.currency)
+}
+
+function ServerEgress({ server }: { server: Server }) {
+  const proxy = server.proxy
+  if (!proxy) return null
+  const host = proxy.host.includes(':') ? `[${proxy.host}]` : proxy.host
+  const address = `SOCKS5 ${host}:${proxy.port}`
+  return (
+    <div className="server-egress-status">
+      <span title={address}>{address}</span>
+      {proxy.read_error && (
+        <span className="server-egress-warning" title={proxy.read_error}>巡检异常</span>
+      )}
+    </div>
+  )
 }
 
 /** 本月账单 + 账户余额。数据来自 BSS，后台每 30 分钟刷一次，这里只负责展示。 */

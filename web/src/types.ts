@@ -84,6 +84,13 @@ export type Server = {
   traffic_checked_at: number
   status_checked_at: number
   secret_configured: boolean
+  proxy?: {
+    host: string
+    port: number
+    username: string
+    password_configured: boolean
+    read_error: string
+  } | null
   managed?: Managed | null
   billing: Billing
   /** 绑定的 DNS 域名；空串 = 没占任何记录 */

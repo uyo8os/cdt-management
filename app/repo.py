@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
+import re
 import threading
 import time
 from typing import Any
@@ -175,11 +177,14 @@ def is_session_revoked(token_id: str) -> bool:
 # servers
 # --------------------------------------------------------------------------
 
+_PROXY_COLUMNS = "proxy_host, proxy_port, proxy_username, proxy_password"
+_NO_PROXY = ("", 0, "", "")
+
 SERVER_COLUMNS = (
     "id, label, access_key_id, access_key_secret, region_id, site, instance_id, "
     "quota_gb, threshold_gb, remark, traffic_used, instance_status, stop_mode, stopped_mode, "
     "public_ip, traffic_checked_at, status_checked_at, monthly_cost, balance_amount, "
-    "billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order"
+    f"billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order, {_PROXY_COLUMNS}"
 )
 
 # 站点取值只有两个；其余一律归一到中国站，避免脏数据流到 endpoint 解析里
@@ -201,10 +206,78 @@ def normalize_site(value: Any) -> str:
     return site if site in SITE_TYPES else "china"
 
 
+def _proxy_host(value: Any) -> str:
+    host = value.strip() if isinstance(value, str) else ""
+    address = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if "%" not in address:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            pass
+        else:
+            if ip.version == 6 or address == host:
+                return str(ip)
+    if len(host) <= 253 and all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label, re.ASCII | re.I)
+        for label in host.removesuffix(".").split(".")
+    ):
+        return host.lower()
+    raise ValueError("SOCKS5 主机必须是域名或 IP 地址")
+
+
+def _proxy_credential(value: Any, label: str) -> str:
+    try:
+        if isinstance(value, str) and len(value) <= 255 and len(value.encode("utf-8")) <= 255:
+            if not re.search(r"[\x00-\x1f\x7f]", value):
+                return value
+    except UnicodeEncodeError:
+        pass
+    raise ValueError(f"SOCKS5 {label}必须是最多 255 字节的文本，且不能包含控制字符")
+
+
+def _proxy_columns(payload: dict[str, Any], existing: Any) -> tuple[str, int, str, str]:
+    saved = tuple(existing[col] for col in _PROXY_COLUMNS.split(", ")) if existing else _NO_PROXY
+    if "proxy" not in payload:
+        return saved
+    proxy = payload["proxy"]
+    if proxy is None:
+        return _NO_PROXY
+    if not isinstance(proxy, dict):
+        raise ValueError("SOCKS5 配置必须是对象")
+    host = _proxy_host(proxy.get("host"))
+    port = proxy.get("port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("SOCKS5 端口必须是 1 到 65535 的整数")
+    username = _proxy_credential(proxy.get("username", ""), "用户名")
+    password = _proxy_credential(proxy.get("password", ""), "密码")
+    if password and not username:
+        raise ValueError("填写 SOCKS5 密码时也需填写用户名")
+    if username and not password:
+        if (host, port, username) == saved[:3] and saved[3]:
+            return saved
+        raise ValueError("请填写 SOCKS5 密码，或清空用户名以使用无认证的代理")
+    return host, port, username, security.encrypt(password)
+
+
+def _server_proxy(
+    host: str, port: int, username: str, password: str, *, for_client: bool
+) -> dict[str, Any] | None:
+    if not host:
+        return None
+    proxy = {"host": host, "port": port, "username": username, "password_configured": bool(password)}
+    if for_client:
+        # 在单个实例实际发请求时解密，避免一条损坏的代理配置影响整批巡检。
+        proxy["encrypted_password"] = password
+    return proxy
+
+
 def _server_row(row: Any, decrypt_secret: bool = False) -> dict[str, Any]:
     item = dict(row)
     item["site"] = normalize_site(item.get("site"))
     item["stop_mode"] = normalize_stop_mode(item.get("stop_mode"))
+    item["proxy"] = _server_proxy(
+        *(item.pop(col) for col in _PROXY_COLUMNS.split(", ")), for_client=decrypt_secret
+    )
     secret = item.pop("access_key_secret", "") or ""
     item["secret_configured"] = bool(secret)
     if decrypt_secret:
@@ -279,6 +352,47 @@ def _gb_value(raw: Any, default: float, label: str) -> float:
     return value
 
 
+def _server_settings(server_id: int) -> Any:
+    if not server_id:
+        return None
+    existing = db.query_one(
+        "SELECT access_key_id, access_key_secret, site, instance_id, stop_mode, "
+        f"region_id, quota_gb, threshold_gb, {_PROXY_COLUMNS} FROM servers WHERE id=?",
+        (server_id,),
+    )
+    if existing is None:
+        raise ValueError("服务器不存在")
+    return existing
+
+
+def connection_test_account(payload: dict[str, Any]) -> dict[str, Any]:
+    existing = _server_settings(int(payload.get("id") or 0))
+    ak = str(payload.get("access_key_id") or "").strip()
+    sk = str(payload.get("access_key_secret") or "").strip()
+    region = str(payload.get("region_id") or "").strip()
+    instance = str(payload.get("instance_id") or "").strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", region):
+        raise ValueError("请填写有效的地域")
+    if not instance:
+        raise ValueError("请填写实例 ID")
+    if existing is not None:
+        ak = ak or existing["access_key_id"]
+        if not sk:
+            try:
+                sk = security.decrypt(existing["access_key_secret"])
+            except Exception:
+                raise ValueError("AccessKey Secret 解密失败，请重新填写") from None
+    if not ak or not sk:
+        raise ValueError("请填写 AccessKey ID 和 AccessKey Secret")
+    return {
+        "access_key_id": ak,
+        "access_key_secret": sk,
+        "region_id": region,
+        "instance_id": instance,
+        "proxy": _server_proxy(*_proxy_columns(payload, existing), for_client=True),
+    }
+
+
 def upsert_server(payload: dict[str, Any]) -> int:
     server_id = int(payload.get("id") or 0)
     label = str(payload.get("label") or "").strip()
@@ -290,17 +404,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
     # 编辑时先把原记录读出来：配额和阈值都只在真的传了的时候才改。老前端 / 只改
     # 别处的接口不带这两个字段，以前会被 `or 默认值` 静默重算（海外机 184 变 188、
     # 国内机被写成 20），现在一律沿用原值。
-    existing = (
-        db.query_one(
-            "SELECT access_key_id, access_key_secret, site, instance_id, stop_mode, "
-            "region_id, quota_gb, threshold_gb FROM servers WHERE id=?",
-            (server_id,),
-        )
-        if server_id
-        else None
-    )
-    if server_id and existing is None:
-        raise ValueError("服务器不存在")
+    existing = _server_settings(server_id)
     # 配额默认为地域所属流量包的额度（中国内地 20 GB、非中国内地 200 GB），但不再是
     # 死值：阿里以后调免费额度、或者账号单独谈过配额，用户自己改就行。
     default_quota = aliyun.pool_quota_gb(region)
@@ -335,6 +439,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
         raise ValueError("地域不能为空")
     if threshold <= 0 or threshold > quota:
         raise ValueError(f"阈值必须大于 0 且不超过配额 {quota:g} GB")
+    proxy = _proxy_columns(payload, existing)
 
     if server_id:
         if not ak:
@@ -358,9 +463,11 @@ def upsert_server(payload: dict[str, Any]) -> int:
             if billing_changed
             else ""
         )
+        proxy_update = ", proxy_host=?, proxy_port=?, proxy_username=?, proxy_password=?" if "proxy" in payload else ""
         db.execute(
             "UPDATE servers SET label=?, access_key_id=?, access_key_secret=?, region_id=?, "
             "site=?, instance_id=?, quota_gb=?, threshold_gb=?, remark=?, stop_mode=?"
+            + proxy_update
             + reset_billing
             + " WHERE id=?",
             (
@@ -374,6 +481,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
                 threshold,
                 remark,
                 stop_mode,
+                *(proxy if proxy_update else ()),
                 server_id,
             ),
         )
@@ -385,7 +493,8 @@ def upsert_server(payload: dict[str, Any]) -> int:
         raise ValueError("新建服务器必须填写 AccessKey Secret")
     return db.insert(
         "INSERT INTO servers(label, access_key_id, access_key_secret, region_id, site, instance_id, "
-        "quota_gb, threshold_gb, remark, stop_mode, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        f"quota_gb, threshold_gb, remark, stop_mode, created_at, {_PROXY_COLUMNS}) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             label or ak[-6:],
             ak,
@@ -398,6 +507,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
             remark,
             stop_mode or DEFAULT_STOP_MODE,
             int(time.time()),
+            *proxy,
         ),
     )
 

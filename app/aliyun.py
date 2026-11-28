@@ -13,15 +13,19 @@ import socket
 import threading
 import time
 from typing import Any
+from urllib.parse import quote
 
-from . import settings
+from . import security, settings
 
 log = logging.getLogger("cdt-management.aliyun")
 
 try:  # pragma: no cover - 依赖是否装好由运行环境决定
     import requests.packages.urllib3.util.connection as urllib3_conn
     from aliyunsdkcore.client import AcsClient
+    from aliyunsdkcore.http import protocol_type
     from aliyunsdkcore.request import CommonRequest
+    from aliyunsdkcore.vendored.requests import Session as SDKSession
+    from aliyunsdkcore.vendored.requests.exceptions import SSLError as SDKSSLError
     from aliyunsdkecs.request.v20140526 import (
         DescribeInstancesRequest,
         StartInstancesRequest,
@@ -56,6 +60,8 @@ class AliyunError(RuntimeError):
 
 def classify_error(exc: Exception | str) -> str:
     """把异常归成大类，供上层决定重试策略：auth 停手、throttle 退避、stock 换机、transient 计重试。"""
+    if isinstance(exc, AliyunError) and exc.kind:
+        return exc.kind
     text = str(exc)
     low = text.lower()
     if any(hint in low for hint in _AUTH_ERROR_HINTS):
@@ -110,6 +116,7 @@ def _error_host(text: str) -> str:
 
 def _redact(text: str) -> str:
     text = _SECRET_PARAM_RE.sub(r"\1=***", text)
+    text = re.sub(r"(?i)(socks5h?://)[^/\s@]+@", r"\1***@", text)
     text = re.sub(r"<[^>]*object at 0x[0-9a-fA-F]+>", "<sdk-error>", text)
     # 对象地址每次调用都不一样。留着它，同一句错误在事件进度里「每行都不同」，
     # 相邻去重就失效了 —— 5 秒一轮的确认器能把一条保活事件刷满。
@@ -119,7 +126,7 @@ def _redact(text: str) -> str:
 
 def brief_error(exc: Exception | str) -> str:
     """把 SDK 原始异常压成一句能直接放进事件/通知的话（脱敏 + 分类）。"""
-    text = str(exc)
+    text = _redact(str(exc))
     low = text.lower()
     host = _error_host(text)
 
@@ -152,7 +159,7 @@ def brief_error(exc: Exception | str) -> str:
         # AccessKeyId / Signature），整段照搬等于把凭据写进事件和通知。
         text = f"{code}：{message}" if message else code
         return _redact(text)[:140]
-    return _redact(text)[:140]
+    return text[:140]
 
 
 # --------------------------------------------------------------------------
@@ -236,13 +243,15 @@ def bss_endpoint(site: str) -> tuple[str, str]:
 BSS_VERSION = "2017-12-14"
 BALANCE_TTL = 6 * 3600
 
-# key: sha256(ak:site) 前 20 位 —— 不把明文 AccessKey 留在内存字典的键里
+# 缓存按账号、站点和出口复用，键只存哈希。
 _balance_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _balance_lock = threading.Lock()
 
 
 def _cache_key(account: dict) -> str:
     raw = f"{account.get('access_key_id') or ''}:{account.get('site') or 'china'}"
+    if account.get("proxy"):
+        raw += json.dumps([account["proxy"], account.get("access_key_secret")], sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
@@ -298,7 +307,7 @@ def _bss_with_site_fallback(
 def get_account_balance(account: dict, force: bool = False) -> dict[str, Any]:
     """账户余额（可用额度 AvailableAmount）。返回 {"amount": float, "currency": "CNY", "site": str}。
 
-    同一 AK + 站点 6 小时内复用缓存：余额变动慢，没必要每次对账都问一遍。
+    同一 AK、站点和出口 6 小时内复用缓存。
     """
     if settings.DRY_RUN:
         state = _mock(account)
@@ -382,15 +391,65 @@ def get_instance_bill(account: dict, cycle: str) -> dict[str, Any]:
     return {"total": round(total, 2), "site": site}
 
 
-def _client(account: dict, region: str | None = None) -> "AcsClient":
+if _SDK_READY:
+    class _Socks5Session(SDKSession):
+        def send(self, request, **kwargs):
+            # 避免 SDK 内部请求绕过代理，或在升级 SDK 后意外使用明文 HTTP。
+            if not request.url.startswith("https://") or kwargs.get("proxies") != self.proxies:
+                raise AliyunError("SOCKS5 出口要求通过已配置的代理发送 HTTPS 请求")
+            try:
+                return super().send(request, **kwargs)
+            except SDKSSLError:
+                raise AliyunError("SOCKS5 出口的 TLS 验证失败，请检查证书和系统时间") from None
+            except (OSError, ValueError) as exc:
+                # 在 SDK 记录网络异常之前转换，避免签名 URL 或代理认证信息进入日志。
+                message = str(exc).lower()
+                if "missing dependencies for socks" in message:
+                    raise AliyunError("运行环境缺少 SOCKS5 支持") from None
+                if "authentication" in message:
+                    raise AliyunError("SOCKS5 代理认证失败，请检查用户名和密码") from None
+                if any(hint in message for hint in _TIMEOUT_HINTS):
+                    raise AliyunError("SOCKS5 出口连接或读取超时", kind="transient") from None
+                raise AliyunError(
+                    "SOCKS5 出口连接失败，请检查代理地址、端口和代理到阿里云的连通性",
+                    kind="transient",
+                ) from None
+
+    class _Socks5Client(AcsClient):
+        def do_action_with_exception(self, request):
+            request.set_protocol_type(protocol_type.HTTPS)
+            return super().do_action_with_exception(request)
+
+
+def _client(account: dict, region: str | None = None, *, probe: bool = False) -> "AcsClient":
     if not _SDK_READY:
         raise AliyunError("阿里云 SDK 未安装，无法调用真实接口")
-    return AcsClient(
-        account["access_key_id"],
-        account["access_key_secret"],
-        region or account["region_id"],
-        timeout=int(settings.HTTP_TIMEOUT),
-    )
+    args = (account["access_key_id"], account["access_key_secret"], region or account["region_id"])
+    options = {"timeout": int(settings.HTTP_TIMEOUT)}
+    if probe:
+        options.update(timeout=5, connect_timeout=5, auto_retry=False)
+    proxy = account.get("proxy")
+    if proxy is None:
+        return AcsClient(*args, **options)
+
+    username = proxy["username"]
+    try:
+        password = security.decrypt(proxy["encrypted_password"])
+    except Exception:
+        raise AliyunError("SOCKS5 代理密码解密失败，请重新填写") from None
+    if bool(username) != bool(password):
+        raise AliyunError("SOCKS5 代理认证配置不完整，请重新填写")
+    auth = f"{quote(username, safe='')}:{quote(password, safe='')}@" if username else ""
+    host = proxy["host"]
+    if ":" in host:
+        host = f"[{host}]"
+    proxies = {"https": f"socks5h://{auth}{host}:{proxy['port']}"}
+    client = _Socks5Client(*args, **options, port=443, proxy=proxies)
+    client.session.close()
+    client.session = _Socks5Session()
+    client.session.trust_env = False
+    client.session.proxies = proxies
+    return client
 
 
 class InstanceInfo:
@@ -527,7 +586,7 @@ def _cdt_traffic_details(client: Any) -> tuple[list[dict[str, Any]], bool]:
     return details, False
 
 
-def get_traffic_gb(account: dict) -> float | None:
+def get_traffic_gb(account: dict, *, probe: bool = False) -> float | None:
     """CDT 当月出方向流量（GB），取实例所属流量包在账号内的合计。
 
     ListCdtInternetTraffic 只有地域维度（BusinessRegionId），没有实例维度；而阿里云
@@ -547,7 +606,7 @@ def get_traffic_gb(account: dict) -> float | None:
     """
     if settings.DRY_RUN:
         return float(_mock(account)["traffic"])
-    client = _client(account, CDT_REGION)
+    client = _client(account, CDT_REGION, probe=probe)
     try:
         details, complete = _cdt_traffic_details(client)
     except Exception as exc:
@@ -575,7 +634,7 @@ def get_traffic_gb(account: dict) -> float | None:
     return total_bytes / (1024 ** 3)
 
 
-def get_instance(account: dict) -> InstanceInfo:
+def get_instance(account: dict, *, probe: bool = False) -> InstanceInfo:
     if settings.DRY_RUN:
         with _MOCK_LOCK:
             state = _mock(account)
@@ -586,13 +645,15 @@ def get_instance(account: dict) -> InstanceInfo:
                 state["public_ip"],
                 str(account.get("region_id") or ""),
             )
-    client = _client(account)
+    client = _client(account, probe=probe)
     request = DescribeInstancesRequest.DescribeInstancesRequest()
     request.set_InstanceIds(json.dumps([account["instance_id"]]))
     try:
         raw = client.do_action_with_exception(request)
         data = json.loads(raw.decode("utf-8"))
         instances = (data.get("Instances") or {}).get("Instance") or []
+        if probe:
+            instances = [item for item in instances if item.get("InstanceId") == account["instance_id"]]
         if not instances:
             # 实例被释放 / 实例 ID 填错 / 地域填错，返回的就是空列表。不拦住的话
             # 用户看到的是「实例状态查询失败：list index out of range」。
@@ -615,6 +676,19 @@ def get_instance(account: dict) -> InstanceInfo:
         addresses = (instance.get("PublicIpAddress") or {}).get("IpAddress") or []
         public_ip = str(addresses[0]) if addresses else ""
     return InstanceInfo(status, mode, public_ip, region)
+
+
+def test_connection(account: dict) -> dict[str, dict[str, str]]:
+    if settings.DRY_RUN:
+        raise ValueError("当前为模拟模式，连接测试需要真实接口")
+    checks = {}
+    for name, query in (("ecs", get_instance), ("cdt", get_traffic_gb)):
+        try:
+            result = query(account, probe=True)
+            checks[name] = {"status": "no_data" if result is None else "ok"}
+        except Exception as exc:
+            checks[name] = {"status": "error", "message": brief_error(exc)}
+    return checks
 
 
 def _error_code(exc: Exception) -> str:
